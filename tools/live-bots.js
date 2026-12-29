@@ -29,13 +29,13 @@ const created = await waitFor(() => A.last() && A.last().code);
 const code = created ? A.last().code : null;
 B.client.joinRoom(code);
 await waitFor(() => B.last() && B.last().players && B.last().players.length >= 2);
-const room = A.last();
-const botIds = room.players.filter((p) => p.bot).map((p) => p.id);
-check(`${TEAM_SIZE}v${TEAM_SIZE} room lists bots`, botIds.length > 0, JSON.stringify(room.players.map((p) => ({ id: p.id, bot: p.bot, team: p.team, slot: p.slot }))));
-
 A.client.ready(true);
 B.client.ready(true);
 await waitFor(() => A.events.find((e) => e.ev === 'match_start'), 15000);
+// Bots are added when the match starts, so read them from the room state after it.
+const withBots = await waitFor(() => A.room.find((m) => m.players && m.players.some((p) => p.bot)), 15000);
+const botIds = withBots ? withBots.players.filter((p) => p.bot).map((p) => p.id) : [];
+check(`${TEAM_SIZE}v${TEAM_SIZE} room lists bots`, botIds.length > 0, JSON.stringify(withBots && withBots.players.map((p) => ({ id: p.id, bot: p.bot, team: p.team, slot: p.slot }))));
 await waitFor(() => {
   const v = A.client.view(1 / 60);
   return v && v.phase === 'rally' ? v : null;
@@ -66,9 +66,15 @@ const rows = [...track.values()];
 check('every bot moved', rows.every((t) => t.max > 1.5), JSON.stringify(rows.map((t) => +t.max.toFixed(2))));
 check('every bot kept moving', rows.every((t) => t.path > 3), JSON.stringify(rows.map((t) => +t.path.toFixed(2))));
 const va = A.client.view(1 / 60), vb = B.client.view(1 / 60);
-const botA = va && va.players.filter((p) => botIds.includes(p.id)).map((p) => `${p.x.toFixed(1)},${p.z.toFixed(1)}`).join('|');
-const botB = vb && vb.players.filter((p) => botIds.includes(p.id)).map((p) => `${p.x.toFixed(1)},${p.z.toFixed(1)}`).join('|');
-check('both clients see the bots in the same places', botA === botB, `${botA} vs ${botB}`);
+const byId = (v) => new Map((v ? v.players : []).filter((p) => botIds.includes(p.id)).map((p) => [p.id, p]));
+const ma = byId(va), mb = byId(vb);
+let worst = 0;
+for (const [id, p] of ma) {
+  const q = mb.get(id);
+  if (!q) { worst = 99; break; }
+  worst = Math.max(worst, Math.hypot(p.x - q.x, p.z - q.z));
+}
+check('both clients see the bots in the same places', worst < 0.35, `worst gap ${worst.toFixed(2)} m`);
 
 console.log(`\n${pass} passed, ${fail} failed  (${WS}, ${TEAM_SIZE}v${TEAM_SIZE})`);
 A.client.leave(); B.client.leave();

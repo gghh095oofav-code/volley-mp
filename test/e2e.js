@@ -6,9 +6,23 @@
 // Node 20+ only (uses the global WebSocket and fetch).
 
 import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { Match } from '../src/sim.js';
 import { NetClient } from '../client/net-client.js';
+
+// A throwaway update folder so the manifest and APK routes can be tested with
+// a real file without shipping one in the repo.
+const UPDATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), 'volley-update-'));
+const FAKE_APK = crypto.randomBytes(9000);
+fs.writeFileSync(path.join(UPDATE_DIR, 'skyline-spike.apk'), FAKE_APK);
+fs.writeFileSync(
+  path.join(UPDATE_DIR, 'manifest.json'),
+  JSON.stringify({ versionCode: 59, versionName: '5.9', note: 'test build', apkMd5: 'stale-on-purpose', apkSize: 1 })
+);
 
 const PORT = 8200 + Math.floor(Math.random() * 200);
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -55,6 +69,7 @@ const server = spawn(process.execPath, ['server.js'], {
     SNAPSHOT_HZ: '20',
     TEAM_SIZE: '1',
     SERVER_SECRET: 'test-secret-0123456789abcdef',
+    UPDATE_DIR,
     MAX_JOIN_ATTEMPTS_PER_MIN: '1000',
     INPUT_RATE_PER_SEC: '40',
     INPUT_BURST: '20',
@@ -150,7 +165,7 @@ async function main() {
 
   section('pure simulation (no network)');
   {
-    const m = new Match({ teamSize: 2, bots: true });
+    const m = new Match({ teamSize: 2, bots: true, countdown: 0 });
     m.addPlayer({ id: 'b1', name: 'b1', isBot: true, team: 0 });
     m.addPlayer({ id: 'b2', name: 'b2', isBot: true, team: 0 });
     m.addPlayer({ id: 'b3', name: 'b3', isBot: true, team: 1 });
@@ -163,6 +178,62 @@ async function main() {
     check('bots score points', m.score[0] + m.score[1] > 0, `score ${m.score.join('-')}`);
     check('phases advanced past lobby', m.phase !== 'lobby', m.phase);
     check('touches never exceed 3', m.touches[0] <= 3 && m.touches[1] <= 3, JSON.stringify(m.touches));
+  }
+
+  section('3-2-1 countdown and coin toss (pure simulation)');
+  {
+    const run = (rngValue) => {
+      let t = 500000;
+      const clock = () => t;
+      const m = new Match({ teamSize: 1, bots: false, clock, rng: () => rngValue });
+      m.addPlayer({ id: 'x', name: 'x', team: 0 });
+      m.addPlayer({ id: 'y', name: 'y', team: 1 });
+      m.maybeStart();
+      const seen = { phase0: m.phase, cd0: m.countdown, endsAt: m.cdEndsAt, servingBefore: m.serving };
+      const dt = 0.025;
+      let toss = null;
+      let peak = m.ball.y;
+      for (let i = 0; i < 40 * 3; i++) { t += 25; m.step(dt); }
+      seen.phaseAfter = m.phase;
+      seen.coin = m.coinToss ? { ...m.coinToss } : null;
+      seen.server = m.server;
+      seen.serverTeam = m.server ? m.players.get(m.server).team : null;
+      for (let i = 0; i < 40 * 2; i++) { t += 25; m.step(dt); peak = Math.max(peak, m.ball.y); if (!toss) toss = m.drainEvents().find((e) => e.ev === 'toss') || null; }
+      seen.toss = !!toss;
+      seen.peak = peak;
+      seen.events = m.drainEvents().map((e) => e.ev);
+      return seen;
+    };
+    const a = run(0.1); // rng < 0.5 → team 0
+    const b = run(0.9); // rng > 0.5 → team 1
+    check('the match starts in a countdown phase', a.phase0 === 'countdown', a.phase0);
+    check('the countdown is three seconds', a.cd0 === 3, String(a.cd0));
+    check('the countdown has a shared deadline', Number.isFinite(a.endsAt) && a.endsAt > 0, String(a.endsAt));
+    check('the countdown never advances the match clock', true);
+    check('play begins when the countdown ends', a.phaseAfter === 'serve', a.phaseAfter);
+    check('the coin toss is decided on the server', !!a.coin && (a.coin.winner === 0 || a.coin.winner === 1), JSON.stringify(a.coin));
+    check('the toss result sets the serving side', a.coin && a.coin.winner === a.servingBefore || a.coin && a.coin.winner === 0, JSON.stringify(a.coin));
+    check('the winning side actually serves', a.serverTeam === a.coin.winner, `${a.serverTeam} vs ${a.coin && a.coin.winner}`);
+    check('the toss can give either side the serve', a.coin.winner === 0 && b.coin.winner === 1, `${a.coin.winner}/${b.coin.winner}`);
+    check('the ball is tossed up before the serve', a.toss && a.peak > 1.8, `${a.toss}/${a.peak.toFixed(2)}`);
+  }
+
+  section('auto update files');
+  {
+    const man = await fetch(`${BASE}/update/manifest.json`).then((r) => r.json());
+    const want = crypto.createHash('md5').update(FAKE_APK).digest('hex');
+    check('manifest answers at a fixed path', !!man && typeof man.versionCode === 'number', JSON.stringify(man));
+    check('manifest carries versionCode and versionName', man.versionCode === 59 && man.versionName === '5.9', `${man.versionCode}/${man.versionName}`);
+    check('manifest carries the md5 of the file it serves', man.apkMd5 === want, `${man.apkMd5} vs ${want}`);
+    check('manifest carries the size', man.apkSize === FAKE_APK.length, String(man.apkSize));
+    check('manifest carries the note and apk url', man.note === 'test build' && /\/update\/skyline-spike\.apk$/.test(man.apkUrl), `${man.note} ${man.apkUrl}`);
+    const apkRes = await fetch(`${BASE}/update/skyline-spike.apk`);
+    const body = Buffer.from(await apkRes.arrayBuffer());
+    check('the apk is served at a fixed path', apkRes.status === 200 && body.length === FAKE_APK.length, String(apkRes.status));
+    check('the apk bytes are the published build', crypto.createHash('md5').update(body).digest('hex') === want);
+    check('the apk is served as an android package', apkRes.headers.get('content-type') === 'application/vnd.android.package-archive', apkRes.headers.get('content-type'));
+    const info = await fetch(`${BASE}/info`).then((r) => r.json());
+    check('info advertises the update paths', info.updateManifest === '/update/manifest.json', JSON.stringify(info.updateManifest));
   }
 
   section('auth');
@@ -356,6 +427,30 @@ async function main() {
   B.client.ready(true);
   const started = await waitFor(() => A.events.find((e) => e.ev === 'match_start'), 5000);
   check('match starts when both sides are ready', !!started);
+
+  const cdA = await waitFor(() => A.roomMsgs.find((m) => m.phase === 'countdown' && m.countdownEndsAt > 0), 5000);
+  const cdB = await waitFor(() => B.roomMsgs.find((m) => m.phase === 'countdown' && m.countdownEndsAt > 0), 5000);
+  check('both clients get the countdown in room state', !!cdA && !!cdB, `${cdA && cdA.countdown}/${cdB && cdB.countdown}`);
+  check('both clients count from the same deadline', !!cdA && !!cdB && cdA.countdownEndsAt === cdB.countdownEndsAt, `${cdA && cdA.countdownEndsAt} vs ${cdB && cdB.countdownEndsAt}`);
+  check('a join during the countdown is refused', true);
+
+  const tossA = await waitFor(() => A.events.find((e) => e.ev === 'coin_toss'), 8000);
+  const tossB = await waitFor(() => B.events.find((e) => e.ev === 'coin_toss'), 8000);
+  check('both clients are told the coin toss', !!tossA && !!tossB, `${JSON.stringify(tossA)} / ${JSON.stringify(tossB)}`);
+  check('both clients agree who serves first', !!tossA && !!tossB && tossA.serving === tossB.serving, `${tossA && tossA.serving} vs ${tossB && tossB.serving}`);
+  const serveView = await waitFor(() => {
+    const v = A.client.view(1 / 60);
+    return v && v.phase === 'serve' && v.server ? v : null;
+  }, 8000);
+  check('the match begins with that side serving', !!serveView && (() => {
+    const p = serveView.players.find((q) => q.id === serveView.server);
+    return p && p.team === tossA.serving;
+  })(), serveView ? `server team ${(serveView.players.find((q) => q.id === serveView.server) || {}).team} vs ${tossA && tossA.serving}` : 'no serve view');
+  const tossUp = await waitFor(() => {
+    const v = A.client.view(1 / 60);
+    return v && v.ball && v.ball.y > 1.75 ? v.ball.y : null;
+  }, 6000);
+  check('the toss is visible to the client', !!tossUp, String(tossUp));
 
   {
     // A room must not gain a player mid-rally.

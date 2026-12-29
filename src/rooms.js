@@ -157,7 +157,8 @@ export class Room {
   tryStart() {
     if (this.match.phase !== 'lobby' && this.match.phase !== 'ended') return;
     const connected = this.connectedHumans;
-    if (connected.length === 0) return;
+    // Two real players, unless bots are on: then one human plus bots still starts.
+    if (connected.length < 2 && !this.match.cfg.bots) return;
     if (!connected.every((s) => s.ready)) return;
     const humans = [0, 0];
     for (const s of connected) {
@@ -192,6 +193,9 @@ export class Room {
       bots: this.match.cfg.bots,
       score: [...this.match.score],
       serving: this.match.serving,
+      countdown: this.match.phase === 'countdown' ? Math.max(0, Math.ceil((this.match.cdEndsAt - this.match.clock()) / 1000)) : 0,
+      countdownEndsAt: this.match.phase === 'countdown' ? this.match.cdEndsAt : 0,
+      coinToss: this.match.coinToss ? { winner: this.match.coinToss.winner, at: this.match.coinToss.at } : null,
       host: (this.humans[0] && this.humans[0].friendCode) || null,
       players: [...this.slots.values()].map((s) => {
         const p = this.match.players.get(s.id);
@@ -496,7 +500,7 @@ export class RoomManager {
           const p = this.presence.get(code);
           if (!p) return { code, online: false };
           const room = p.room ? this.rooms.get(p.room) : null;
-          const live = room && (room.match.phase === 'rally' || room.match.phase === 'serve');
+          const live = room && (room.match.phase === 'rally' || room.match.phase === 'serve' || room.match.phase === 'countdown');
           return { code, online: true, name: p.name, room: p.room || null, inMatch: !!live };
         });
         conn.send(JSON.stringify({ t: 'presence', results }));
@@ -522,7 +526,7 @@ export class RoomManager {
           return;
         }
         const theirRoom = target.room ? this.rooms.get(target.room) : null;
-        if (theirRoom && (theirRoom.match.phase === 'rally' || theirRoom.match.phase === 'serve')) {
+        if (theirRoom && (theirRoom.match.phase === 'rally' || theirRoom.match.phase === 'serve' || theirRoom.match.phase === 'countdown')) {
           conn.send(errorMessage('invite_busy', 'that friend is in a match right now'));
           return;
         }
@@ -556,7 +560,7 @@ export class RoomManager {
     if (conn.data.room && conn.data.room !== room) this.leave(conn);
     // A room must not gain a player mid-rally: teams and slots are locked while
     // the match is running. Resuming your own slot is a different path and still works.
-    if (room.match.phase === 'rally' || room.match.phase === 'serve') {
+    if (room.match.phase === 'rally' || room.match.phase === 'serve' || room.match.phase === 'countdown') {
       this.metrics.inc('joins_rejected');
       conn.send(errorMessage('match_running', 'that match has already started'));
       return;
@@ -649,7 +653,7 @@ export class RoomManager {
     for (const [code, room] of this.rooms) {
       room.step(dt);
       players += room.connectedHumans.length;
-      if (room.match.phase === 'rally' || room.match.phase === 'serve') matches++;
+      if (room.match.phase === 'rally' || room.match.phase === 'serve' || room.match.phase === 'countdown') matches++;
       if (room.match.tick % Math.round(this.cfg.tickHz) === 0) {
         const alive = room.sweep(now);
         if (!alive) {

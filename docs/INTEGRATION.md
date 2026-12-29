@@ -73,6 +73,18 @@ the same origin automatically, which is why the browser test client needs no con
 - Bots on the server are simple: they chase the landing point and pick bump/set/spike
   by touch count. They are not the single-player AI.
 - Team switching is lobby-only; once a match starts the teams are locked.
+- The start sequence needs nothing from the client. After both players are ready the
+  room sits in phase `countdown` for three seconds, then the server tosses a coin and
+  the winning side serves. `net-client`'s view already carries `phase`,
+  `countdown`, `countdownEndsAt` and the snapshot field `ct` (coin toss winner, `-1`
+  before it), so a 3-2-1 or a "you serve first" line is a render of fields you
+  already have. Events `countdown`, `countdown_end`, `coin_toss` and `toss` arrive in
+  the normal event stream if a sound or animation wants them.
+- The serve toss is simulated on the server: the ball rises and falls in the same
+  snapshots as everything else, so both devices see it without any client physics.
+  Pressing serve launches it from wherever it is; if the server player does nothing,
+  the server serves on its own when the ball comes down.
+- Prediction is paused while the countdown runs, so the local player will not drift.
 - `net.setTeam(team, slot)` takes an optional slot number (0..teamSize-1). Leave it
   out and the server picks the first free slot on that side. The server answers
   `slot_taken` if another player holds it and `bad_slot` if the room has no such

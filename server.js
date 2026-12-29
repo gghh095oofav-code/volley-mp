@@ -4,6 +4,7 @@
 // game traffic on /ws. Match state lives in memory and is owned entirely by this process.
 
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -109,6 +110,55 @@ function serveStatic(req, res, urlPath) {
   });
 }
 
+// ---------------------------------------------------------------- auto update
+// Two fixed paths, no build directories: /update/manifest.json and
+// /update/skyline-spike.apk. tools/publish-apk.mjs writes both, replacing the
+// single APK each time. The manifest is corrected against the file on disk, so
+// the hash it advertises is always the hash of the bytes we serve.
+const UPDATE_DIR = process.env.UPDATE_DIR ? path.resolve(process.env.UPDATE_DIR) : path.join(HERE, 'update');
+const APK_FILE = 'skyline-spike.apk';
+const APK_PATH = path.join(UPDATE_DIR, APK_FILE);
+const MANIFEST_PATH = path.join(UPDATE_DIR, 'manifest.json');
+let apkCache = { mtimeMs: 0, md5: null, size: null };
+
+function apkFacts() {
+  let st;
+  try {
+    st = fs.statSync(APK_PATH);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  if (apkCache.mtimeMs !== st.mtimeMs) {
+    apkCache = {
+      mtimeMs: st.mtimeMs,
+      md5: crypto.createHash('md5').update(fs.readFileSync(APK_PATH)).digest('hex'),
+      size: st.size,
+    };
+  }
+  return { md5: apkCache.md5, size: apkCache.size, mtimeMs: st.mtimeMs };
+}
+
+function updateManifest(origin) {
+  let meta = {};
+  try {
+    meta = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
+  } catch {
+    meta = {};
+  }
+  const apk = apkFacts();
+  return {
+    versionCode: Number.isFinite(meta.versionCode) ? meta.versionCode : 0,
+    versionName: typeof meta.versionName === 'string' ? meta.versionName : '0.0.0',
+    apkMd5: apk ? apk.md5 : null,
+    apkSize: apk ? apk.size : null,
+    note: typeof meta.note === 'string' ? meta.note : '',
+    apkUrl: `${origin}/update/${APK_FILE}`,
+    updatedAt: apk ? new Date(apk.mtimeMs).toISOString() : null,
+    published: !!apk,
+  };
+}
+
 const server = http.createServer(async (req, res) => {
   metrics.inc('http_requests');
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
@@ -173,6 +223,33 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (url.pathname === '/update/manifest.json' || url.pathname === '/update' || url.pathname === '/update/') {
+    const origin = `${req.headers['x-forwarded-proto'] || 'https'}://${req.headers.host || 'volley-mp.onrender.com'}`;
+    json(res, 200, updateManifest(origin), CORS);
+    return;
+  }
+
+  if (url.pathname === `/update/${APK_FILE}`) {
+    const apk = apkFacts();
+    if (!apk) {
+      json(res, 404, { error: 'no_build_published', hint: 'run tools/publish-apk.mjs with a built APK' }, CORS);
+      return;
+    }
+    res.writeHead(200, {
+      ...CORS,
+      'content-type': 'application/vnd.android.package-archive',
+      'content-length': apk.size,
+      'cache-control': 'no-cache',
+      'content-disposition': `attachment; filename="${APK_FILE}"`,
+    });
+    if (req.method === 'HEAD') {
+      res.end();
+      return;
+    }
+    fs.createReadStream(APK_PATH).pipe(res);
+    return;
+  }
+
   if (url.pathname === '/favicon.ico') {
     res.writeHead(204);
     res.end();
@@ -184,6 +261,8 @@ const server = http.createServer(async (req, res) => {
       service: 'volley-mp',
       protocol: PROTOCOL_VERSION,
       websocket: '/ws',
+      updateManifest: '/update/manifest.json',
+      updateApk: `/update/${APK_FILE}`,
       tickHz: cfg.tickHz,
       snapshotHz: cfg.snapshotHz,
       maxRooms: cfg.maxRooms,

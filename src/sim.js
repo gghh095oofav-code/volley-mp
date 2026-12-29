@@ -28,6 +28,10 @@ export const DEFAULT_SIM = {
   targetScore: 15,
   hardCap: 21,
   serveTimeout: 8,
+  countdown: 3,        // seconds of 3-2-1 before the first serve
+  tossDelay: 0.4,      // beat between the countdown ending and the ball leaving the hand
+  tossSpeed: 4.2,      // upward velocity of the serve toss, m/s
+  tossHandY: 1.35,     // height the ball is held at before the toss
   pointPause: 1.6,
   lobbyPause: 0.9,
   courtHalfWidth: HALF_W,
@@ -67,6 +71,13 @@ export class Match {
     this.rallyT = 0;
     this.matchId = 0;
     this.finished = false;
+    this.clock = opts.clock || (() => Date.now()); // injectable so tests can fast-forward
+    this.coinToss = null; // { winner, at } once the first serve is decided
+    this.rng = opts.rng || Math.random;
+    this.countdown = 0;   // seconds left on the 3-2-1, 0 when not counting
+    this.cdEndsAt = 0;    // server epoch ms the countdown ends at
+    this.tossing = false; // the serve toss is in the air
+    this.tossDelay = 0;   // time left before the ball is thrown
   }
 
   // ---------------------------------------------------------------- players
@@ -162,7 +173,7 @@ export class Match {
     this.players.delete(id);
     this.emit({ ev: 'leave', id, name: p.name });
     if (this.server === id) this.server = null;
-    if (this.phase === 'rally' || this.phase === 'serve') this.checkRoster();
+    if (this.phase === 'rally' || this.phase === 'serve' || this.phase === 'countdown') this.checkRoster();
   }
 
   setConnected(id, connected) {
@@ -216,8 +227,15 @@ export class Match {
       this.score = [0, 0];
       this.serving = 0;
       this.finished = false;
-      this.newServe();
+      this.lineUp(); // everyone to their spots; who serves is not decided yet
+      this.phase = 'countdown';
+      this.coinToss = null;
+      this.countdown = this.cfg.countdown;
+      this.cdEndsAt = this.clock() + Math.round(this.cfg.countdown * 1000);
+      this.tossing = false;
+      this.tossDelay = this.cfg.tossDelay;
       this.emit({ ev: 'match_start', matchId: this.matchId, teams: [n[0], n[1]] });
+      this.emit({ ev: 'countdown', endsAt: this.cdEndsAt, seconds: this.cfg.countdown });
     }
   }
 
@@ -256,6 +274,86 @@ export class Match {
     this.emit({ ev: 'serve_ready', team, server: server.id });
   }
 
+  // The 3-2-1 before the first serve. Runs on Date.now() so every client counts
+  // from the same instant, and it does not touch this.time or phaseT.
+  stepCountdown() {
+    this.countdown = Math.max(0, (this.cdEndsAt - this.clock()) / 1000);
+    if (this.countdown > 0) return;
+    // Someone left during the countdown: end it instead of starting a broken match.
+    this.checkRoster();
+    if (this.phase !== 'countdown') return;
+    // The coin toss: decided here, on the server, and published to everyone.
+    const winner = this.rng() < 0.5 ? 0 : 1;
+    this.serving = winner;
+    this.coinToss = { winner, at: this.clock() };
+    this.emit({ ev: 'coin_toss', serving: winner, at: this.coinToss.at });
+    this.emit({ ev: 'countdown_end', endsAt: this.cdEndsAt });
+    this.newServe(); // positions everyone for the winning side's serve
+  }
+
+  // Everyone to their home spot, ball parked at the net, no server yet.
+  lineUp() {
+    for (const p of this.players.values()) {
+      const [hx, hz] = homeSpot(p.team, p.slot);
+      p.x = hx;
+      p.z = hz;
+      p.y = 0;
+      p.vx = p.vy = p.vz = 0;
+      p.onGround = true;
+      p.pose = 'idle';
+      p.poseT = 0;
+      p.cooldown = 0;
+      p.input.a = null;
+    }
+    this.server = null;
+    const b = this.ball;
+    b.x = 0;
+    b.y = 1.35;
+    b.z = 0;
+    b.vx = b.vy = b.vz = 0;
+    b.px = b.x;
+    b.py = b.y;
+    b.pz = b.z;
+  }
+
+  // Throw the ball up. Both clients see it rise because the ball rides in the
+  // snapshots; nothing here depends on a client animating it.
+  startToss(server) {
+    const b = this.ball;
+    const s = server.team === 0 ? 1 : -1;
+    b.x = server.x;
+    b.z = server.z - 0.45 * s;
+    b.y = this.cfg.tossHandY;
+    b.vx = 0;
+    b.vz = 0;
+    b.vy = this.cfg.tossSpeed;
+    b.px = b.x;
+    b.py = b.y;
+    b.pz = b.z;
+    this.tossing = true;
+    this.emit({ ev: 'toss', by: server.id, team: server.team, slot: server.slot, kind: 'SERVE', at: this.clock() });
+  }
+
+  // The ball stays above the server's hand while it rises and falls. If nobody
+  // hits it by the time it comes back down, the serve fires on its own, the same
+  // way the offline game auto-hits a toss.
+  stepToss(dt, server) {
+    const b = this.ball;
+    const g = this.cfg.ballGravity;
+    if (server) {
+      const s = server.team === 0 ? 1 : -1;
+      b.x = server.x;
+      b.z = server.z - 0.45 * s;
+    }
+    b.vy -= g * dt;
+    b.y += b.vy * dt;
+    if (b.vy < 0 && b.y <= this.cfg.tossHandY) {
+      b.y = this.cfg.tossHandY;
+      b.vy = 0;
+      this.serve(server, 0);
+    }
+  }
+
   holdBall() {
     const server = this.players.get(this.server);
     const b = this.ball;
@@ -272,6 +370,7 @@ export class Match {
 
   serve(p, aimX) {
     if (this.phase !== 'serve' || p.id !== this.server) return false;
+    this.tossing = false;
     const s = p.team === 0 ? 1 : -1;
     const target = [clamp(aimX * 3.6, -3.6, 3.6), this.cfg.ballRadius, -6.2 * s];
     this.launch(target, 1.25, p, 'serve');
@@ -429,6 +528,8 @@ export class Match {
 
   step(dt) {
     this.tick++;
+    // The 3-2-1 runs on the wall clock and never advances the match clock.
+    if (this.phase === 'countdown') { this.stepCountdown(); return; }
     this.time += dt;
 
     if (this.phase === 'lobby') return;
@@ -469,10 +570,16 @@ export class Match {
     }
 
     if (this.phase === 'serve') {
-      this.holdBall();
       this.phaseT -= dt;
       const server = this.players.get(this.server);
-      if (this.phaseT <= 0 && server && (server.isBot || !server.connected)) {
+      if (!this.tossing) {
+        this.tossDelay -= dt;
+        this.holdBall();
+        if (this.tossDelay <= 0 && server) this.startToss(server);
+      } else {
+        this.stepToss(dt, server);
+      }
+      if (this.phase === 'serve' && this.phaseT <= 0 && server && (server.isBot || !server.connected)) {
         this.serve(server, 0);
       }
       return;
@@ -716,6 +823,9 @@ export class Match {
       sv: this.serving,
       tc: [...this.touches],
       srv: this.server,
+      cd: this.phase === 'countdown' ? Math.max(0, Math.ceil((this.cdEndsAt - this.clock()) / 1000)) : 0,
+      cdEndsAt: this.phase === 'countdown' ? this.cdEndsAt : 0,
+      ct: this.coinToss ? this.coinToss.winner : -1,
       b: [round(this.ball.x), round(this.ball.y), round(this.ball.z)],
       bv: [round(this.ball.vx), round(this.ball.vy), round(this.ball.vz)],
       p: ps,

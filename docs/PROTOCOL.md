@@ -61,6 +61,7 @@ while a match is in `serve` or `rally`; resuming your own slot still works.
  "resumeToken":"<32 hex>","teamSize":2,"bots":false}
 {"t":"resumed","code":"AB2CD3","you":{...},"resumeToken":"..."}
 {"t":"room","code":"AB2CD3","phase":"lobby","teamSize":2,"bots":false,"score":[0,0],"serving":0,
+ "countdown":0,"countdownEndsAt":0,"coinToss":null,
  "players":[{"id":"p-...","name":"Ravi","team":0,"slot":0,"connected":true,"ready":false,"bot":false}]}
 {"t":"state","match":{...snapshot...}}
 {"t":"s", ...snapshot at 20 Hz...}
@@ -89,6 +90,10 @@ Events inside `batch`:
 
 | ev | fields |
 | --- | --- |
+| `countdown` | `endsAt` (server epoch ms), `seconds` |
+| `countdown_end` | `endsAt` |
+| `coin_toss` | `serving` (0 or 1), `at` (server epoch ms) |
+| `toss` | `by`, `team`, `slot`, `kind` (`SERVE`), `at` |
 | `point` | `team`, `score`, `why` (`landed in`, `out`, `stalled rally`) |
 | `match_start` | `matchId`, `teams` |
 | `match_end` | `winner`, `score`, `reason` (`score`, `cap`, `team left`, `no players`) |
@@ -98,6 +103,25 @@ Events inside `batch`:
 | `team` | `id`, `team`, `slot` |
 | `invite` | `from:{code,name}`, `room` |
 | `chat` | `id`, `name`, `text` |
+
+## How a match begins
+
+1. Every connected player is ready. The server moves the room to phase `countdown`
+   and publishes `countdownEndsAt`, one wall-clock instant every client counts from.
+   Room state carries `phase: "countdown"`, `countdown` (seconds left, 3, 2, 1) and
+   `countdownEndsAt`. Snapshots carry the same as `cd` and `cdEndsAt`. The countdown
+   never advances the match clock and play is held: players cannot move, and any
+   `i` they send is ignored.
+2. When the deadline passes the server tosses a coin. The result is server-side
+   only: `coin_toss` with `serving: 0|1`, and room state gains
+   `coinToss: { winner, at }`. Snapshots carry `ct` (`-1` before the toss, then the
+   winning side). That side serves first.
+3. Phase becomes `serve` and the winning side's server gets the ball. The ball is
+   held at the hand for `tossDelay` (0.4 s), then thrown up (`toss` event, ball
+   rising in snapshots). The server player hits it with `{"t":"i","a":"serve"}`,
+   which launches from wherever the ball is. If nobody hits it, the serve fires on
+   its own when the ball falls back to hand height, so a serve always happens.
+   `serveTimeout` still auto-serves for a bot or a disconnected server.
 
 Errors: `bad_message bad_json bad_move bad_seq bad_action bad_code bad_team bad_pid
 bad_codes hello_required auth_failed no_such_room room_full no_capacity rate_limited

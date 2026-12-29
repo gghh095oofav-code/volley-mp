@@ -406,7 +406,9 @@ export class NetClient {
         connected: p[7] === 1,
       });
     }
-    this.predict(dtSeconds, b);
+    // While the 3-2-1 runs the server holds everyone still; predicting movement
+    // would slide the local player forward and snap back.
+    if (b.ph !== 'countdown') this.predict(dtSeconds, b);
     if (this.you) {
       const mine = players.find((p) => p.id === this.you.id);
       if (mine) {
@@ -422,6 +424,8 @@ export class NetClient {
       tick: b.tick,
       ts: b.ts,
       phase: b.ph,
+      countdown: b.cd || 0,
+      countdownEndsAt: b.cdEndsAt || 0,
       score: b.sc,
       serving: b.sv,
       server: b.srv,

@@ -53,7 +53,7 @@ function stubNet() {
 function h(tag, props, ...kids) {
   const el = document.createElement(tag);
   Object.assign(el, props || {});
-  for (const k of kids.flat()) if (k !== null && k !== false && k !== undefined) el.append(k);
+  for (const k of kids.flat(Infinity)) if (k !== null && k !== false && k !== undefined) el.append(k);
   return el;
 }
 const btn = (label, fn, props) => h('button', { textContent: label, onclick: fn, ...props });

@@ -232,6 +232,8 @@ export class Room {
     if (events.length) {
       for (const e of events) {
         if (e.ev === 'point') this.metrics.inc('points');
+        // The toss result belongs in room state too, so every client can show it.
+        if (e.ev === 'coin_toss') this.broadcast(this.roomState());
         if (e.ev === 'match_end') {
           this.metrics.inc('matches_finished');
           // A rematch needs everyone to press Ready again.

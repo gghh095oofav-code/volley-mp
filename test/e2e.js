@@ -438,6 +438,13 @@ async function main() {
   const tossB = await waitFor(() => B.events.find((e) => e.ev === 'coin_toss'), 8000);
   check('both clients are told the coin toss', !!tossA && !!tossB, `${JSON.stringify(tossA)} / ${JSON.stringify(tossB)}`);
   check('both clients agree who serves first', !!tossA && !!tossB && tossA.serving === tossB.serving, `${tossA && tossA.serving} vs ${tossB && tossB.serving}`);
+  const roomToss = await waitFor(() => A.roomMsgs.find((m) => m.coinToss && m.coinToss.winner >= 0), 6000);
+  check('room state publishes the toss result', !!roomToss && roomToss.coinToss.winner === tossA.serving, JSON.stringify(roomToss && roomToss.coinToss));
+  const ctSnap = await waitFor(() => {
+    const sn = A.client.snapshots.at(-1);
+    return sn && sn.ct >= 0 ? sn.ct : null;
+  }, 6000);
+  check('snapshots carry the toss result', ctSnap === tossA.serving, `${ctSnap} vs ${tossA && tossA.serving}`);
   const serveView = await waitFor(() => {
     const v = A.client.view(1 / 60);
     return v && v.phase === 'serve' && v.server ? v : null;

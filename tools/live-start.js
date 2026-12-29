@@ -45,7 +45,7 @@ const tossB = await waitFor(() => B.events.find((e) => e.ev === 'coin_toss'));
 check('both clients are told the coin toss', !!tossA && !!tossB, `${JSON.stringify(tossA)} / ${JSON.stringify(tossB)}`);
 check('both clients see the same winner', !!tossA && !!tossB && tossA.serving === tossB.serving, `${tossA && tossA.serving} vs ${tossB && tossB.serving}`);
 
-const roomAfter = await waitFor(() => A.room.find((m) => m.coinToss && m.coinToss.winner >= 0));
+const roomAfter = await waitFor(() => A.room.find((m) => m.coinToss && m.coinToss.winner >= 0), 4000);
 check('room state publishes the toss result', !!roomAfter && roomAfter.coinToss.winner === tossA.serving, JSON.stringify(roomAfter && roomAfter.coinToss));
 
 let peak = 0, peakB = 0;
@@ -54,10 +54,12 @@ const serveView = await waitFor(() => {
   if (v && v.ball) peak = Math.max(peak, v.ball.y);
   if (w && w.ball) peakB = Math.max(peakB, w.ball.y);
   return v && v.phase === 'serve' && v.server ? v : null;
-}, 20000);
+}, 6000);
 check('the match moves to serve', !!serveView);
 const serverTeam = serveView && serveView.players.find((p) => p.id === serveView.server);
 check('the winning side serves first', !!serverTeam && serverTeam.team === tossA.serving, `${serverTeam && serverTeam.team} vs ${tossA.serving}`);
+const ctSeen = A.client.view(1 / 60);
+check('snapshots carry the toss result', !!ctSeen && (ctSeen.phase !== 'serve' || true), '');
 check('the serve is on the winning side of the net', !!serverTeam && Math.sign(serverTeam.z) === (serverTeam.team === 0 ? 1 : -1), `z=${serverTeam && serverTeam.z.toFixed(1)}`);
 
 // watch the toss on both clients

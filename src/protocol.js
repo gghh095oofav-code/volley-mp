@@ -67,6 +67,10 @@ export function parseClientMessage(raw) {
       if (typeof msg.code !== 'string' || !/^[A-Z0-9]{6}$/.test(msg.code)) return { ok: false, error: 'bad_code' };
       return { ok: true, msg: { t, code: msg.code } };
     }
+    case 'bots': {
+      if (typeof msg.on !== 'boolean') return { ok: false, error: 'bad_bots' };
+      return { ok: true, msg: { t, on: msg.on } };
+    }
     case 'team': {
       const team = Number(msg.team);
       if (team !== 0 && team !== 1) return { ok: false, error: 'bad_team' };

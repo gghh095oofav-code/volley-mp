@@ -58,7 +58,7 @@ export function loadConfig() {
     maxJoinAttemptsPerMin: int('MAX_JOIN_ATTEMPTS_PER_MIN', 30, 1, 600),
     heartbeatMs: int('HEARTBEAT_MS', 10000, 1000, 60000),
     idleTimeoutMs: int('IDLE_TIMEOUT_MS', 30000, 5000, 300000),
-    presencePerMin: int('PRESENCE_PER_MIN', 20, 1, 600),
+    presencePerMin: int('PRESENCE_PER_MIN', 30, 1, 600),
     invitePerMin: int('INVITE_PER_MIN', 10, 1, 600),
     protocolErrorsBeforeClose: int('PROTOCOL_ERRORS_BEFORE_CLOSE', 10, 1, 100),
 

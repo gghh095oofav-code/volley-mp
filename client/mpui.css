@@ -1,0 +1,26 @@
+#mp,#mp-hud,#mp-over,#mp-toast{position:fixed;font:600 14px sans-serif;color:#fff;box-sizing:border-box;--blue:#3d8bff;--red:#ff5160;--line:#ffffff30}
+#mp,#mp-over{inset:0;z-index:50;overflow:auto;background:linear-gradient(160deg,#070b14f7,#141b2df7);padding:14px max(16px,env(safe-area-inset-right)) 24px}
+#mp-over{z-index:60;text-align:center;padding-top:14vh}
+#mp[hidden],#mp-hud[hidden],#mp-over[hidden],#mp-toast[hidden]{display:none}
+#mp *,#mp-over *{box-sizing:border-box}
+#mp h1,#mp-over h1{font:italic 800 24px sans-serif;margin:4px 0 12px}
+#mp .w,#mp-over .w{max-width:620px;margin:auto}
+#mp .row,#mp-over .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:8px 0}
+#mp .grow{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis}
+#mp button,#mp-over button{min-height:44px;padding:0 16px;border:1px solid var(--line);border-radius:14px;background:#ffffff14;color:#fff;font:inherit}
+#mp button.go,#mp-over button.go{background:#fff;color:#0b1220;font-style:italic;font-weight:800}
+#mp button.on{border-color:#fff;background:#ffffff38}
+#mp button:disabled{opacity:.35}
+#mp input{min-height:44px;width:150px;flex:1;border-radius:14px;border:1px solid var(--line);background:#0005;color:#fff;padding:0 12px;font:inherit}
+#mp .code{font:800 26px monospace;letter-spacing:4px}
+#mp .team{flex:1;min-width:240px;border-top:4px solid var(--blue);background:#ffffff0c;padding:8px 10px;align-self:stretch}
+#mp .team.red{border-color:var(--red)}
+#mp .err{color:#ff9aa3;min-height:18px}
+#mp .dot,#mp-hud .dot{display:inline-block;width:10px;height:10px;border-radius:50%;background:#7b8294;flex:none}
+#mp .dot.ok,#mp-hud .dot.ok{background:#38d67a}
+#mp .dot.match,#mp-hud .dot.match{background:#ffb52e}
+#mp-hud{top:6px;right:max(8px,env(safe-area-inset-right));z-index:40;pointer-events:none;background:#070b14b0;border-radius:14px;padding:6px 10px;font-size:11px;min-width:128px}
+#mp-hud .score{font:italic 800 18px sans-serif;text-align:center}
+#mp-hud .bar{height:4px;background:#ffffff22;margin:3px 0}
+#mp-hud .bar i{display:block;height:100%}
+#mp-toast{left:50%;bottom:18px;transform:translateX(-50%);z-index:70;background:#fff;color:#0b1220;border-radius:14px;padding:10px 16px}

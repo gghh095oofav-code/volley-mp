@@ -110,6 +110,15 @@ export class Room {
     this.log.info('slot_removed', { room: this.code, player: playerId });
   }
 
+  setBots(on) {
+    this.match.cfg.bots = on === true;
+    if (!on) {
+      for (const slot of [...this.slots.values()]) if (slot.isBot) this.removeSlot(slot.id);
+    }
+    this.lastActivity = Date.now();
+    this.log.info('bots_toggled', { room: this.code, bots: this.match.cfg.bots });
+  }
+
   setReady(conn, ready) {
     const slot = this.slots.get(conn.data.playerId);
     if (!slot) return;
@@ -183,10 +192,12 @@ export class Room {
       bots: this.match.cfg.bots,
       score: [...this.match.score],
       serving: this.match.serving,
+      host: (this.humans[0] && this.humans[0].friendCode) || null,
       players: [...this.slots.values()].map((s) => {
         const p = this.match.players.get(s.id);
         return {
           id: s.id,
+          code: s.friendCode || null,
           name: s.name,
           team: p ? p.team : 0,
           slot: p ? p.slot : 0,
@@ -217,7 +228,12 @@ export class Room {
     if (events.length) {
       for (const e of events) {
         if (e.ev === 'point') this.metrics.inc('points');
-        if (e.ev === 'match_end') this.metrics.inc('matches_finished');
+        if (e.ev === 'match_end') {
+          this.metrics.inc('matches_finished');
+          // A rematch needs everyone to press Ready again.
+          for (const slot of this.slots.values()) if (!slot.isBot) slot.ready = false;
+          setTimeout(() => this.broadcast(this.roomState()), 0);
+        }
       }
       this.broadcast({ t: 'e', ev: 'batch', items: events });
     }
@@ -424,6 +440,22 @@ export class RoomManager {
         const room = conn.data.room;
         if (!room) return;
         room.setReady(conn, msg.ready);
+        return;
+      }
+      case 'bots': {
+        const room = conn.data.room;
+        if (!room) return;
+        if (room.match.phase !== 'lobby' && room.match.phase !== 'ended') {
+          conn.send(errorMessage('match_running', 'bots are locked once the match starts'));
+          return;
+        }
+        const host = room.humans[0];
+        if (!host || host.friendCode !== conn.data.friendCode) {
+          conn.send(errorMessage('not_host', 'only the host can change bots'));
+          return;
+        }
+        room.setBots(msg.on);
+        room.broadcast(room.roomState());
         return;
       }
       case 'team': {

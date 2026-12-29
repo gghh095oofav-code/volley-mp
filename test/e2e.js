@@ -32,6 +32,8 @@ let pass = 0;
 let fail = 0;
 const failures = [];
 
+const maxd = (run, p) => Number(run.maxd.get(p.id).toFixed(2));
+
 function check(name, ok, detail = '') {
   if (ok) {
     pass++;
@@ -178,6 +180,84 @@ async function main() {
     check('bots score points', m.score[0] + m.score[1] > 0, `score ${m.score.join('-')}`);
     check('phases advanced past lobby', m.phase !== 'lobby', m.phase);
     check('touches never exceed 3', m.touches[0] <= 3 && m.touches[1] <= 3, JSON.stringify(m.touches));
+  }
+
+  section('bots move with a purpose (pure simulation)');
+  {
+    // A match with bots and humans, sampled over a long stretch of play.
+    const runBots = (teamSize, humans) => {
+      let t = 2e6;
+      const clock = () => t;
+      const m = new Match({ teamSize, bots: true, countdown: 0, clock });
+      for (const h of humans) m.addPlayer({ id: h.id, name: h.id, team: h.team });
+      // Bots fill whatever the humans leave.
+      let n = 0;
+      for (let team = 0; team < 2; team++) {
+        for (let slot = 0; slot < teamSize; slot++) {
+          const used = [...m.players.values()].filter((p) => p.team === team).length;
+          if (used >= teamSize) break;
+          m.addPlayer({ id: `bot-${team}-${n++}`, name: 'bot', isBot: true, team });
+        }
+      }
+      m.maybeStart();
+      const bots = [...m.players.values()].filter((p) => p.isBot);
+      const start = new Map(bots.map((p) => [p.id, { x: p.x, z: p.z }]));
+      const maxd = new Map(bots.map((p) => [p.id, 0]));
+      const path = new Map(bots.map((p) => [p.id, 0]));
+      const last = new Map(bots.map((p) => [p.id, { x: p.x, z: p.z }]));
+      const kinds = new Map(bots.map((p) => [p.id, { serve: 0, spike: 0, bump: 0 }]));
+      for (let i = 0; i < 40 * 30; i++) {
+        t += 25;
+        m.step(0.025);
+        for (const e of m.drainEvents()) {
+          if (e.ev === 'hit' && kinds.has(e.by)) {
+            const k = kinds.get(e.by);
+            if (k[e.kind] !== undefined) k[e.kind]++;
+          }
+        }
+        for (const p of bots) {
+          const s0 = start.get(p.id);
+          const d = Math.hypot(p.x - s0.x, p.z - s0.z);
+          if (d > maxd.get(p.id)) maxd.set(p.id, d);
+          const l = last.get(p.id);
+          path.set(p.id, path.get(p.id) + Math.hypot(p.x - l.x, p.z - l.z));
+          last.set(p.id, { x: p.x, z: p.z });
+        }
+      }
+      return { m, bots, maxd, path, kinds };
+    };
+
+    const two = runBots(2, [{ id: 'h0', team: 0 }, { id: 'h1', team: 1 }]);
+    check('2v2 with humans has two bots', two.bots.length === 2, String(two.bots.length));
+    const twoMove = two.bots.map((p) => maxd(two, p));
+    check('every bot in the 2v2 covers ground', twoMove.every((d) => d > 1.5), JSON.stringify(twoMove));
+    const twoPath = two.bots.map((p) => Number(two.path.get(p.id).toFixed(1)));
+    check('every bot in the 2v2 keeps moving', twoPath.every((d) => d > 3), JSON.stringify(twoPath));
+
+    const four = runBots(4, [{ id: 'h0', team: 0 }, { id: 'h1', team: 1 }]);
+    check('4v4 with humans has six bots', four.bots.length === 6, String(four.bots.length));
+    const fourMove = four.bots.map((p) => maxd(four, p));
+    check('every bot in the 4v4 covers ground', fourMove.every((d) => d > 1.5), JSON.stringify(fourMove));
+    check('at least four of the six bots really travel', fourMove.filter((d) => d > 3).length >= 4, JSON.stringify(fourMove));
+    const fourPath = four.bots.map((p) => Number(four.path.get(p.id).toFixed(1)));
+    check('every bot in the 4v4 keeps moving', fourPath.every((d) => d > 3), JSON.stringify(fourPath));
+
+    // Bots on their own: they must serve and spike without a human.
+    let t = 3e6;
+    const clock = () => t;
+    const solo = new Match({ teamSize: 2, bots: true, countdown: 0, clock });
+    for (const [id, team] of [['s1', 0], ['s2', 0], ['s3', 1], ['s4', 1]]) solo.addPlayer({ id, name: id, isBot: true, team });
+    solo.maybeStart();
+    const soloKinds = { serve: 0, spike: 0, bump: 0, set: 0 };
+    for (let i = 0; i < 40 * 40; i++) {
+      t += 25;
+      solo.step(0.025);
+      for (const e of solo.drainEvents()) if (e.ev === 'hit' && soloKinds[e.kind] !== undefined) soloKinds[e.kind]++;
+    }
+    check('bots serve on their own', soloKinds.serve > 0, JSON.stringify(soloKinds));
+    check('bots bump and set on their own', soloKinds.bump > 0 && soloKinds.set > 0, JSON.stringify(soloKinds));
+    check('bots spike on their own', soloKinds.spike > 0, JSON.stringify(soloKinds));
+    check('bots-only match scores points', solo.score[0] + solo.score[1] > 0, solo.score.join('-'));
   }
 
   section('3-2-1 countdown and coin toss (pure simulation)');

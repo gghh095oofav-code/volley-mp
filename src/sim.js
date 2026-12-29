@@ -720,68 +720,95 @@ export class Match {
 
   // ---------------------------------------------------------------- bots
 
+  // Every bot gets a job every tick: chase the ball, cover behind the chaser, or
+  // take the block/cover spot while the ball is on the other side. Nobody idles.
   botThink(p, dt) {
     p.botTimer -= dt;
     const b = this.ball;
-    const s = p.team === 0 ? 1 : -1;
+    const s = p.team === 0 ? 1 : -1; // team 0 defends z > 0
+    const onOurHalf = (z) => (s > 0 ? z > -0.2 : z < 0.2);
 
     if (this.phase === 'serve') {
-      if (p.id === this.server && this.phaseT < this.cfg.serveTimeout - 0.8) {
-        p.input.a = 'serve';
-        p.input.mx = (Math.random() * 2 - 1) * 0.5;
+      if (p.id === this.server) {
+        // Wait for the toss to be in the air, then hit it.
+        if (this.tossing && p.botTimer <= 0) {
+          p.input.a = 'serve';
+          p.input.mx = clamp((Math.random() * 2 - 1) * 0.6, -1, 1);
+          p.botTimer = 0.3;
+        }
+        return;
       }
+      const server = this.players.get(this.server);
+      const side = p.slot % 2 === 0 ? 1 : -1;
+      const tx = server ? clamp(server.x * 0.5 + 1.6 * side, -3.6, 3.6) : 0;
+      this.botMoveTo(p, tx, clamp(2.8 * s, -9, 9), 0.7);
       return;
     }
+
     if (this.phase !== 'rally') {
+      const [hx, hz] = homeSpot(p.team, p.slot);
+      this.botMoveTo(p, hx, hz, 0.55);
+      return;
+    }
+
+    const pred = this.predictLanding(1.8);
+    const team = [...this.players.values()].filter((q) => q.team === p.team);
+    const dist = (q) => (pred ? Math.hypot(pred.x - q.x, pred.z - q.z) : Math.hypot(b.x - q.x, b.z - q.z));
+    const chaser = team.reduce((best, q) => (dist(q) < dist(best) ? q : best), team[0]);
+    const iAmChaser = chaser ? chaser.id === p.id : true;
+    const ours = onOurHalf(pred ? pred.z : b.z);
+
+    let tx;
+    let tz;
+    let speed;
+    if (ours) {
+      const bx = pred ? pred.x : b.x;
+      const bz = pred ? pred.z : b.z;
+      if (iAmChaser) {
+        tx = bx;
+        tz = bz;
+        speed = 0.95;
+      } else {
+        // Cover the space behind the player taking the ball.
+        tx = bx * 0.5 + (bx >= 0 ? -2.2 : 2.2);
+        tz = bz + 2.4 * s;
+        speed = 0.7;
+      }
+    } else {
+      // The ball is theirs: front slot blocks at the net, deep slot covers the back.
+      const front = p.slot === 0 || p.slot === 1;
+      tx = clamp(b.x * 0.45, -3.2, 3.2);
+      tz = (front ? 1.6 : 5.2) * s;
+      speed = 0.7;
+    }
+    tx = clamp(tx, -4.2, 4.2);
+    tz = s > 0 ? clamp(tz, 0.6, 9.5) : clamp(tz, -9.5, -0.6);
+    this.botMoveTo(p, tx, tz, speed);
+
+    if (this.inReach(p) && this.canHit(p) && this.onSide(p) && p.botTimer <= 0) {
+      const t = this.touches[p.team];
+      let kind = 'bump';
+      if (t === 1) kind = 'set';
+      else if (t === 2) kind = b.y > 1.5 && Math.abs(p.z) < 4.5 ? 'spike' : 'bump';
+      if (kind === 'spike') p.input.j = true;
+      p.input.a = kind;
+      p.input.mx = clamp((Math.random() * 2 - 1) * 0.6, -1, 1);
+      p.botTimer = 0.25 + Math.random() * 0.2;
+    }
+  }
+
+  // Point a bot at a spot on the floor.
+  botMoveTo(p, tx, tz, speed) {
+    const dx = tx - p.x;
+    const dz = tz - p.z;
+    const d = Math.hypot(dx, dz);
+    if (d < 0.25) {
       p.input.mx = 0;
       p.input.mz = 0;
       return;
     }
-
-    const pred = this.predictLanding(0.6);
-    const incoming = pred && (s > 0 ? pred.z > -0.2 : pred.z < 0.2) && pred.z !== null;
-    const teamMates = [...this.players.values()].filter((q) => q.team === p.team && q !== p);
-    const myDist = pred ? Math.hypot(pred.x - p.x, pred.z - p.z) : 99;
-    const closest = teamMates.every((q) => {
-      const d = pred ? Math.hypot(pred.x - q.x, pred.z - q.z) : 99;
-      return myDist <= d;
-    });
-
-    if (incoming && closest) {
-      const tx = pred.x;
-      const tz = pred.z;
-      const dx = tx - p.x;
-      const dz = tz - p.z;
-      const d = Math.hypot(dx, dz);
-      if (d > 0.25) {
-        p.input.mx = clamp(dx / Math.max(d, 0.001), -1, 1);
-        p.input.mz = clamp(dz / Math.max(d, 0.001), -1, 1);
-      } else {
-        p.input.mx = 0;
-        p.input.mz = 0;
-      }
-      if (this.inReach(p) && this.canHit(p) && p.botTimer <= 0 && this.onSide(p)) {
-        const t = this.touches[p.team];
-        let kind = 'bump';
-        if (t === 1) kind = 'set';
-        if (t === 2) kind = b.y > 1.6 && Math.abs(p.z) < 4.2 ? 'spike' : 'bump';
-        p.input.a = kind;
-        p.input.mx = clamp((Math.random() * 2 - 1) * 0.6, -1, 1);
-        p.botTimer = 0.25 + Math.random() * 0.2;
-      }
-    } else {
-      const [hx, hz] = homeSpot(p.team, p.slot);
-      const dx = hx - p.x;
-      const dz = hz - p.z;
-      const d = Math.hypot(dx, dz);
-      if (d > 0.5) {
-        p.input.mx = clamp(dx / d, -1, 1) * 0.6;
-        p.input.mz = clamp(dz / d, -1, 1) * 0.6;
-      } else {
-        p.input.mx = 0;
-        p.input.mz = 0;
-      }
-    }
+    p.input.mx = clamp(dx / d, -1, 1) * speed;
+    p.input.mz = clamp(dz / d, -1, 1) * speed;
   }
 
   predictLanding(maxT = 1.4) {

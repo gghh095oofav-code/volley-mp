@@ -74,7 +74,14 @@ export function parseClientMessage(raw) {
     case 'team': {
       const team = Number(msg.team);
       if (team !== 0 && team !== 1) return { ok: false, error: 'bad_team' };
-      return { ok: true, msg: { t, team } };
+      // Optional: take one specific slot on that side. Omitted = the server picks.
+      let slot;
+      if (msg.slot !== undefined && msg.slot !== null) {
+        const n = Number(msg.slot);
+        if (!Number.isInteger(n) || n < 0 || n > 3) return { ok: false, error: 'bad_slot' };
+        slot = n;
+      }
+      return { ok: true, msg: { t, team, slot } };
     }
     case 'ready':
       return { ok: true, msg: { t, ready: msg.ready !== false } };

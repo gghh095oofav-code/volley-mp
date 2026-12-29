@@ -43,7 +43,7 @@ In `net.js`, the first constant:
 var DEFAULT_SERVER = (window.SS_SERVER || 'wss://volley-mp.onrender.com/ws');
 ```
 
-Set that to the deployed host. When the page is served over http/https the bridge uses
+It is already pinned to the deployed host, wss://volley-mp.onrender.com/ws. Set that to another host only if the service moves. When the page is served over http/https the bridge uses
 the same origin automatically, which is why the browser test client needs no config.
 
 ## What a match does
@@ -73,6 +73,10 @@ the same origin automatically, which is why the browser test client needs no con
 - Bots on the server are simple: they chase the landing point and pick bump/set/spike
   by touch count. They are not the single-player AI.
 - Team switching is lobby-only; once a match starts the teams are locked.
+- `net.setTeam(team, slot)` takes an optional slot number (0..teamSize-1). Leave it
+  out and the server picks the first free slot on that side. The server answers
+  `slot_taken` if another player holds it and `bad_slot` if the room has no such
+  slot, so a slot grid should disable taken slots and re-render from room state.
 
 ## Testing before shipping
 

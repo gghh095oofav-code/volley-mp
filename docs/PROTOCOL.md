@@ -25,6 +25,7 @@ origins work as well as `https://`.
 {"t":"join","code":"AB2CD3"}
 {"t":"resume","code":"AB2CD3","playerId":"p-1a2b3c4d5e6f","resumeToken":"<32 hex>"}
 {"t":"team","team":0}
+{"t":"team","team":0,"slot":1}
 {"t":"ready","ready":true}
 {"t":"i","seq":17,"mx":0.5,"mz":-1,"j":false,"a":"spike"}
 {"t":"presence","codes":["AB2CD3","XY7Z29"]}
@@ -41,6 +42,12 @@ origins work as well as `https://`.
   `serve`, `bump`, `set`, `spike`, `tip`, `block`. `seq` must increase.
 - `team` only while the room is in the lobby. `join` is refused with `match_running`
 while a match is in `serve` or `rally`; resuming your own slot still works.
+- `team` takes an optional `slot`: an integer 0..(`teamSize`-1) picking the exact
+  position on that side. Omit it and the server gives you the first free slot, as
+  before. `slot` is refused with `slot_taken` when another player holds it, and
+  `bad_slot` when the room has no such slot or the value is not an integer.
+  `team_full` still applies when the side is already full. Re-sending the team and
+  slot you already hold is accepted and returns the room state unchanged.
 
 ## Server → client
 

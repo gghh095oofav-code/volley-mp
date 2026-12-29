@@ -282,6 +282,57 @@ async function main() {
     H.client.close();
   }
 
+  section('slot selection');
+  {
+    const S1 = makeClient('SlotOne');
+    const S2 = makeClient('SlotTwo');
+    await S1.client.connect();
+    await S2.client.connect();
+    S1.client.createRoom({ teamSize: 2 });
+    const s1Room = await waitFor(() => S1.roomMsgs.find((m) => m.type === 'joined'), 5000);
+    S2.client.joinRoom(s1Room.code);
+    await waitFor(() => S2.roomMsgs.find((m) => m.type === 'joined'), 5000);
+
+    const roomOf = (c) => [...c.roomMsgs].reverse().find((m) => m.type === 'state');
+
+    S2.client.send({ t: 'team', team: 0, slot: 1 });
+    const moved = await waitFor(() => {
+      const st = roomOf(S2);
+      const me = st && st.players ? st.players.find((p) => p.code === S2.client.friendCode) : null;
+      return me && me.team === 0 && me.slot === 1 ? me : null;
+    }, 5000);
+    check('a player can take a specific free slot', !!moved, JSON.stringify(moved));
+
+    // S2 now holds team 0 slot 1; ask for the host's slot 0 from S2.
+    S2.errors.length = 0;
+    S2.client.send({ t: 'team', team: 0, slot: 0 });
+    const taken = await waitFor(() => S2.errors.find((e) => e.code === 'slot_taken'), 5000);
+    check('an occupied slot is refused with slot_taken', !!taken, JSON.stringify(S2.errors));
+
+    // Slot 3 is a valid slot number but this room only has two per side.
+    S1.errors.length = 0;
+    S1.client.send({ t: 'team', team: 0, slot: 3 });
+    const bad = await waitFor(() => S1.errors.find((e) => e.code === 'bad_slot'), 5000);
+    check('a slot the room does not have is refused with bad_slot', !!bad, JSON.stringify(S1.errors));
+
+    S1.errors.length = 0;
+    S1.client.send({ t: 'team', team: 0, slot: 99 });
+    const junk = await waitFor(() => S1.errors.find((e) => /bad_slot/.test((e.code || '') + ' ' + (e.message || ''))), 5000);
+    check('a nonsense slot value is refused too', !!junk, JSON.stringify(S1.errors));
+
+    S2.client.send({ t: 'team', team: 1 });
+    const oldStyle = await waitFor(() => {
+      const st = roomOf(S2);
+      const me = st && st.players ? st.players.find((p) => p.code === S2.client.friendCode) : null;
+      return me && me.team === 1 ? me : null;
+    }, 5000);
+    check('a client that sends no slot still switches side', !!oldStyle, JSON.stringify(oldStyle));
+    check('the server picked a free slot for it', !!oldStyle && Number.isInteger(oldStyle.slot), JSON.stringify(oldStyle));
+
+    S1.client.close();
+    S2.client.close();
+  }
+
   section('two clients, one room');
   const A = makeClient('Tester-A');
   const B = makeClient('Tester-B');

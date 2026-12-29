@@ -465,9 +465,10 @@ export class RoomManager {
           conn.send(errorMessage('match_running', 'teams are locked once the match starts'));
           return;
         }
-        const res = room.match.setTeam(conn.data.playerId, msg.team);
+        const res = room.match.setTeam(conn.data.playerId, msg.team, msg.slot);
         if (!res.ok) {
-          conn.send(errorMessage(res.error, 'that team is full'));
+          const text = res.error === 'slot_taken' ? 'that slot is already taken' : res.error === 'bad_slot' ? 'that slot does not exist in this room' : 'that team is full';
+          conn.send(errorMessage(res.error, text));
           return;
         }
         room.broadcast(room.roomState());

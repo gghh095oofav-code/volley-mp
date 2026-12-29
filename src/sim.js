@@ -116,30 +116,44 @@ export class Match {
     return p;
   }
 
-  // Move a player to the other team while the room is still in the lobby.
-  setTeam(id, team) {
+  // Move a player to a side while the room is still in the lobby.
+  // `slot` is optional: with it the player takes that exact slot, without it the
+  // server picks the first free one (the behaviour every existing client gets).
+  setTeam(id, team, slot) {
     const p = this.players.get(id);
     if (!p) return { ok: false, error: 'no_such_player' };
-    if (p.team === team) return { ok: true };
     if (team !== 0 && team !== 1) return { ok: false, error: 'bad_team' };
-    const counts = [0, 0];
-    for (const q of this.players.values()) if (q !== p) counts[q.team]++;
-    if (counts[team] >= this.cfg.teamSize) return { ok: false, error: 'team_full' };
-    p.team = team;
-    const used = new Set(
+    const taken = new Set(
       [...this.players.values()].filter((q) => q.team === team && q !== p).map((q) => q.slot)
     );
-    let slot = 0;
-    while (used.has(slot) && slot < 4) slot++;
-    p.slot = slot;
-    const [hx, hz] = homeSpot(team, slot);
+    let want = null;
+    if (slot !== undefined && slot !== null) {
+      if (!Number.isInteger(slot) || slot < 0 || slot >= this.cfg.teamSize) {
+        return { ok: false, error: 'bad_slot' };
+      }
+      if (taken.has(slot)) return { ok: false, error: 'slot_taken' };
+      want = slot;
+    }
+    if (p.team === team && (want === null || p.slot === want)) return { ok: true };
+    const counts = [0, 0];
+    for (const q of this.players.values()) if (q !== p) counts[q.team]++;
+    if (p.team !== team && counts[team] >= this.cfg.teamSize) return { ok: false, error: 'team_full' };
+    p.team = team;
+    let chosen = want;
+    if (chosen === null) {
+      chosen = 0;
+      while (taken.has(chosen) && chosen < 4) chosen++;
+    }
+    const slotOut = chosen;
+    p.slot = slotOut;
+    const [hx, hz] = homeSpot(team, slotOut);
     p.x = hx;
     p.z = hz;
     p.y = 0;
     p.vx = p.vy = p.vz = 0;
     p.yaw = team === 0 ? Math.PI : 0;
-    this.emit({ ev: 'team', id, team, slot });
-    return { ok: true, team, slot };
+    this.emit({ ev: 'team', id, team, slot: slotOut });
+    return { ok: true, team, slot: slotOut };
   }
 
   removePlayer(id) {

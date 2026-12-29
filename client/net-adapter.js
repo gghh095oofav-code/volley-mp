@@ -232,9 +232,12 @@
         return p.then(function () { return room; });
       },
 
-      setTeam: function (team) {
+      // setTeam(team) keeps the old behaviour; setTeam(team, slot) takes one exact slot.
+      setTeam: function (team, slot) {
         var p = expect(['room'], 8000);
-        client.send({ t: 'team', team: team });
+        var msg = { t: 'team', team: team };
+        if (typeof slot === 'number') msg.slot = slot;
+        client.send(msg);
         return p;
       },
 

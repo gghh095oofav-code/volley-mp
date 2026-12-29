@@ -1,0 +1,726 @@
+// Authoritative volleyball simulation.
+//
+// Court geometry, gravity, drag and net height match the client's own numbers
+// (BR = .105, NETH = 2.43, G = 9.81, KD = .029, half court 4.5 x 9, net 9.7 wide),
+// so the same ball flight the game draws is the one the server decides.
+//
+// Team 0 defends z > 0, team 1 defends z < 0. Team 0 attacks toward -z.
+// Nothing here trusts the client: inputs are movement axes plus one action press,
+// and every point is decided by this file.
+
+export const BALL_R = 0.105;
+export const NET_H = 2.43;
+export const HALF_W = 4.5;
+export const HALF_L = 9;
+export const NET_HALF_W = 4.85;
+
+export const DEFAULT_SIM = {
+  playerSpeed: 5.4,
+  playerAccel: 26,
+  jumpVelocity: 6.9,
+  playerGravity: 18,
+  ballGravity: 9.81,
+  drag: 0.029,
+  reach: 1.05,
+  reachAir: 1.2,
+  hitCooldown: 0.28,
+  maxTouches: 3,
+  targetScore: 15,
+  hardCap: 21,
+  serveTimeout: 8,
+  pointPause: 1.6,
+  lobbyPause: 0.9,
+  courtHalfWidth: HALF_W,
+  courtHalfLength: HALF_L,
+  netHeight: NET_H,
+  ballRadius: BALL_R,
+  teamSize: 2,
+  bots: false,
+};
+
+const SUBSTEP = 1 / 90;
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+
+function homeSpot(team, slot) {
+  // Same formation the client uses: two close to the net, two deep.
+  const s = team === 0 ? 1 : -1;
+  const spots = [[-2, 1], [1.8, 1.2], [-2.2, 6], [2.4, 5.6]];
+  const [x, z] = spots[slot % 4];
+  return [x, z * s];
+}
+
+export class Match {
+  constructor(opts = {}) {
+    this.cfg = { ...DEFAULT_SIM, ...opts };
+    this.players = new Map();
+    this.events = [];
+    this.tick = 0;
+    this.time = 0;
+    this.score = [0, 0];
+    this.serving = 0;
+    this.phase = 'lobby';
+    this.phaseT = 0;
+    this.touches = [0, 0];
+    this.lastTouch = null; // { id, team, kind }
+    this.server = null; // player id serving
+    this.ball = { x: 0, y: 1.4, z: 0, vx: 0, vy: 0, vz: 0, px: 0, py: 1.4, pz: 0 };
+    this.rallyT = 0;
+    this.matchId = 0;
+    this.finished = false;
+  }
+
+  // ---------------------------------------------------------------- players
+
+  addPlayer({ id, name = 'player', team = null, isBot = false, slot = null }) {
+    if (this.players.size >= this.cfg.teamSize * 2) return null;
+    const counts = [0, 0];
+    for (const p of this.players.values()) counts[p.team]++;
+    let t = team;
+    if (t !== 0 && t !== 1) t = counts[0] <= counts[1] ? 0 : 1;
+    if (counts[t] >= this.cfg.teamSize) t = 1 - t;
+    if (counts[t] >= this.cfg.teamSize) return null;
+
+    const used = new Set([...this.players.values()].filter((p) => p.team === t).map((p) => p.slot));
+    let s = slot;
+    if (s === null || used.has(s)) {
+      s = 0;
+      while (used.has(s) && s < 4) s++;
+    }
+    const [x, z] = homeSpot(t, s);
+    const p = {
+      id,
+      name,
+      team: t,
+      slot: s,
+      isBot,
+      x,
+      y: 0,
+      z,
+      vx: 0,
+      vy: 0,
+      vz: 0,
+      yaw: t === 0 ? Math.PI : 0,
+      onGround: true,
+      pose: 'idle',
+      poseT: 0,
+      cooldown: 0,
+      input: { mx: 0, mz: 0, j: false, a: null },
+      lastSeq: -1,
+      hits: 0,
+      botTimer: 0,
+      botAct: 0,
+      connected: true,
+    };
+    this.players.set(id, p);
+    this.emit({ ev: 'join', id, name, team: t, slot: s });
+    return p;
+  }
+
+  // Move a player to the other team while the room is still in the lobby.
+  setTeam(id, team) {
+    const p = this.players.get(id);
+    if (!p) return { ok: false, error: 'no_such_player' };
+    if (p.team === team) return { ok: true };
+    if (team !== 0 && team !== 1) return { ok: false, error: 'bad_team' };
+    const counts = [0, 0];
+    for (const q of this.players.values()) if (q !== p) counts[q.team]++;
+    if (counts[team] >= this.cfg.teamSize) return { ok: false, error: 'team_full' };
+    p.team = team;
+    const used = new Set(
+      [...this.players.values()].filter((q) => q.team === team && q !== p).map((q) => q.slot)
+    );
+    let slot = 0;
+    while (used.has(slot) && slot < 4) slot++;
+    p.slot = slot;
+    const [hx, hz] = homeSpot(team, slot);
+    p.x = hx;
+    p.z = hz;
+    p.y = 0;
+    p.vx = p.vy = p.vz = 0;
+    p.yaw = team === 0 ? Math.PI : 0;
+    this.emit({ ev: 'team', id, team, slot });
+    return { ok: true, team, slot };
+  }
+
+  removePlayer(id) {
+    const p = this.players.get(id);
+    if (!p) return;
+    this.players.delete(id);
+    this.emit({ ev: 'leave', id, name: p.name });
+    if (this.server === id) this.server = null;
+    if (this.phase === 'rally' || this.phase === 'serve') this.checkRoster();
+  }
+
+  setConnected(id, connected) {
+    const p = this.players.get(id);
+    if (p) p.connected = connected;
+  }
+
+  setInput(id, input) {
+    const p = this.players.get(id);
+    if (!p) return false;
+    if (typeof input.seq === 'number') {
+      if (input.seq <= p.lastSeq) return false; // stale or replayed input
+      p.lastSeq = input.seq;
+    }
+    p.input.mx = input.mx;
+    p.input.mz = input.mz;
+    p.input.j = input.j === true;
+    if (input.a) p.input.a = input.a;
+    return true;
+  }
+
+  humansOn(team) {
+    let n = 0;
+    for (const p of this.players.values()) if (p.team === team && !p.isBot && p.connected) n++;
+    return n;
+  }
+
+  botsOn(team) {
+    let n = 0;
+    for (const p of this.players.values()) if (p.team === team && p.isBot) n++;
+    return n;
+  }
+
+  checkRoster() {
+    for (const team of [0, 1]) {
+      if (this.humansOn(team) === 0 && this.botsOn(team) === 0 && this.players.size > 0) {
+        // A team lost every human: end the match cleanly instead of playing alone.
+        this.finish(1 - team, 'team left');
+        return;
+      }
+    }
+  }
+
+  maybeStart() {
+    if (this.phase !== 'lobby') return;
+    const n = [0, 0];
+    for (const p of this.players.values()) if (p.connected || p.isBot) n[p.team]++;
+    const min = Math.min(1, this.cfg.teamSize);
+    if (n[0] >= min && n[1] >= min) {
+      this.matchId++;
+      this.score = [0, 0];
+      this.serving = 0;
+      this.finished = false;
+      this.newServe();
+      this.emit({ ev: 'match_start', matchId: this.matchId, teams: [n[0], n[1]] });
+    }
+  }
+
+  // ---------------------------------------------------------------- phases
+
+  newServe() {
+    this.phase = 'serve';
+    this.phaseT = this.cfg.serveTimeout;
+    this.touches = [0, 0];
+    this.lastTouch = null;
+    this.rallyT = 0;
+    const team = this.serving;
+    const roster = [...this.players.values()].filter((p) => p.team === team);
+    if (roster.length === 0) {
+      this.finish(1 - team, 'no players');
+      return;
+    }
+    const server = roster.find((p) => p.connected) || roster[0];
+    this.server = server.id;
+    for (const p of this.players.values()) {
+      const [hx, hz] = homeSpot(p.team, p.slot);
+      p.x = hx;
+      p.z = hz;
+      p.y = 0;
+      p.vx = p.vy = p.vz = 0;
+      p.onGround = true;
+      p.pose = 'idle';
+      p.poseT = 0;
+      p.cooldown = 0;
+      p.input.a = null;
+    }
+    const s = team === 0 ? 1 : -1;
+    server.x = 1.5 * s;
+    server.z = 11.5 * s;
+    this.holdBall();
+    this.emit({ ev: 'serve_ready', team, server: server.id });
+  }
+
+  holdBall() {
+    const server = this.players.get(this.server);
+    const b = this.ball;
+    if (!server) return;
+    const s = server.team === 0 ? 1 : -1;
+    b.x = server.x;
+    b.y = 1.35;
+    b.z = server.z - 0.45 * s;
+    b.vx = b.vy = b.vz = 0;
+    b.px = b.x;
+    b.py = b.y;
+    b.pz = b.z;
+  }
+
+  serve(p, aimX) {
+    if (this.phase !== 'serve' || p.id !== this.server) return false;
+    const s = p.team === 0 ? 1 : -1;
+    const target = [clamp(aimX * 3.6, -3.6, 3.6), this.cfg.ballRadius, -6.2 * s];
+    this.launch(target, 1.25, p, 'serve');
+    this.phase = 'rally';
+    this.phaseT = 0;
+    this.touches = [0, 0];
+    this.lastTouch = { id: p.id, team: p.team, kind: 'serve' };
+    this.emit({ ev: 'serve', by: p.id, team: p.team });
+    return true;
+  }
+
+  finish(winner, why = '') {
+    if (this.finished) return;
+    this.finished = true;
+    this.phase = 'ended';
+    this.phaseT = 0;
+    this.emit({ ev: 'match_end', winner, score: [...this.score], reason: why });
+  }
+
+  point(team, why) {
+    this.score[team]++;
+    this.serving = team;
+    this.phase = 'point';
+    this.phaseT = this.cfg.pointPause;
+    this.emit({ ev: 'point', team, score: [...this.score], why });
+    const [a, b] = this.score;
+    if ((a >= this.cfg.targetScore || b >= this.cfg.targetScore) && Math.abs(a - b) >= 2) {
+      this.finish(a > b ? 0 : 1, 'score');
+    } else if (a >= this.cfg.hardCap || b >= this.cfg.hardCap) {
+      this.finish(a > b ? 0 : 1, 'cap');
+    }
+  }
+
+  emit(e) {
+    this.events.push(e);
+    if (this.events.length > 64) this.events.shift();
+  }
+
+  drainEvents() {
+    const out = this.events;
+    this.events = [];
+    return out;
+  }
+
+  // ---------------------------------------------------------------- ball
+
+  // Solve a launch velocity that puts the ball on `target` after `time` seconds,
+  // correcting for drag with two numeric passes.
+  launch(target, time, player, kind) {
+    const b = this.ball;
+    const dx = target[0] - b.x;
+    const dy = target[1] - b.y;
+    const dz = target[2] - b.z;
+    const g = this.cfg.ballGravity;
+    let vx = dx / time;
+    let vz = dz / time;
+    let vy = (dy + 0.5 * g * time * time) / time;
+    for (let pass = 0; pass < 2; pass++) {
+      const sim = { x: b.x, y: b.y, z: b.z, vx, vy, vz };
+      const n = Math.max(1, Math.round(time / SUBSTEP));
+      const h = time / n;
+      for (let i = 0; i < n; i++) integrate(sim, h, g, this.cfg.drag);
+      vx += (target[0] - sim.x) / time * 0.9;
+      vy += (target[1] - sim.y) / time * 0.9;
+      vz += (target[2] - sim.z) / time * 0.9;
+    }
+    b.vx = vx;
+    b.vy = vy;
+    b.vz = vz;
+    if (player) player.pose = 'swing';
+    if (player) player.poseT = 0.32;
+    this.emit({ ev: 'hit', by: player ? player.id : null, team: player ? player.team : null, kind });
+  }
+
+  // ---------------------------------------------------------------- hitting
+
+  canHit(p) {
+    if (p.cooldown > 0) return false;
+    if (this.lastTouch && this.lastTouch.id === p.id) return false;
+    if (this.touches[p.team] >= this.cfg.maxTouches) return false;
+    return true;
+  }
+
+  inReach(p) {
+    const b = this.ball;
+    const reach = p.onGround ? this.cfg.reach : this.cfg.reachAir;
+    const cx = p.x;
+    const cy = p.y + 1.15;
+    const cz = p.z;
+    const d = Math.hypot(b.x - cx, b.y - cy, b.z - cz);
+    if (d > reach) return false;
+    if (b.y > p.y + 2.6) return false;
+    return true;
+  }
+
+  onSide(p) {
+    const b = this.ball;
+    if (p.team === 0) return b.z >= -0.35;
+    return b.z <= 0.35;
+  }
+
+  doHit(p, kind, aimX) {
+    const s = p.team === 0 ? 1 : -1;
+    const b = this.ball;
+    const aim = clamp(aimX, -1, 1);
+    let target;
+    let time;
+    let out = kind;
+    switch (kind) {
+      case 'bump':
+        target = [aim * 1.8, 3.0, 3.1 * s];
+        time = 1.15;
+        break;
+      case 'set':
+        target = [aim * 2.6, 3.15, 1.15 * s];
+        time = 0.9;
+        break;
+      case 'spike':
+        target = [aim * 3.4, this.cfg.ballRadius, -3.4 * s];
+        time = 0.62;
+        break;
+      case 'tip':
+        target = [aim * 2.0, this.cfg.ballRadius, -1.5 * s];
+        time = 0.95;
+        break;
+      case 'block':
+        target = [aim * 1.6, this.cfg.ballRadius, -2.2 * s];
+        time = 0.7;
+        break;
+      default:
+        target = [aim * 1.8, 3.0, 3.1 * s];
+        time = 1.15;
+        out = 'bump';
+    }
+    // A spike from your own backcourt is just a hard drive; keep it legal.
+    if (out === 'spike' && Math.abs(p.z) > 5.5) {
+      target = [aim * 3.0, this.cfg.ballRadius, -5.0 * s];
+      time = 0.8;
+    }
+    if (out === 'spike' && b.y < 1.4) out = 'bump';
+    if (out === 'spike' && b.y < 1.4) {
+      target = [aim * 1.8, 3.0, 3.1 * s];
+      time = 1.15;
+    }
+    this.touches[p.team]++;
+    this.lastTouch = { id: p.id, team: p.team, kind: out };
+    p.cooldown = this.cfg.hitCooldown;
+    p.hits++;
+    if (out === 'block') p.pose = 'block';
+    this.launch(target, time, p, out);
+    return out;
+  }
+
+  // ---------------------------------------------------------------- step
+
+  step(dt) {
+    this.tick++;
+    this.time += dt;
+
+    if (this.phase === 'lobby') return;
+    if (this.phase === 'ended') return;
+
+    for (const p of this.players.values()) {
+      if (p.isBot) this.botThink(p, dt);
+    }
+
+    // Movement first, so a hit this tick uses where the player actually is.
+    for (const p of this.players.values()) {
+      if (!p.connected && !p.isBot) {
+        p.input.mx = 0;
+        p.input.mz = 0;
+        p.input.j = false;
+      }
+      this.stepPlayer(p, dt);
+      if (p.cooldown > 0) p.cooldown = Math.max(0, p.cooldown - dt);
+      if (p.poseT > 0) {
+        p.poseT = Math.max(0, p.poseT - dt);
+        if (p.poseT === 0) p.pose = 'idle';
+      }
+    }
+
+    // Actions.
+    for (const p of this.players.values()) {
+      const act = p.input.a;
+      if (!act) continue;
+      p.input.a = null;
+      if (this.phase === 'serve') {
+        if (act === 'serve' && p.id === this.server) this.serve(p, p.input.mx);
+        continue;
+      }
+      if (this.phase !== 'rally') continue;
+      if (!this.inReach(p) || !this.onSide(p)) continue;
+      if (!this.canHit(p)) continue;
+      this.doHit(p, act, p.input.mx);
+    }
+
+    if (this.phase === 'serve') {
+      this.holdBall();
+      this.phaseT -= dt;
+      const server = this.players.get(this.server);
+      if (this.phaseT <= 0 && server && (server.isBot || !server.connected)) {
+        this.serve(server, 0);
+      }
+      return;
+    }
+
+    if (this.phase === 'point') {
+      this.phaseT -= dt;
+      this.stepBall(dt);
+      if (this.phaseT <= 0) {
+        if (!this.finished) this.newServe();
+      }
+      return;
+    }
+
+    if (this.phase === 'rally') {
+      this.rallyT += dt;
+      this.stepBall(dt);
+      if (this.rallyT > 45) this.point(1 - this.serving, 'stalled rally');
+    }
+  }
+
+  stepPlayer(p, dt) {
+    const inp = p.input;
+    let tx = inp.mx;
+    let tz = inp.mz;
+    const mag = Math.hypot(tx, tz);
+    if (mag > 1) {
+      tx /= mag;
+      tz /= mag;
+    }
+    const desiredVx = tx * this.cfg.playerSpeed;
+    const desiredVz = tz * this.cfg.playerSpeed;
+    const ax = desiredVx - p.vx;
+    const az = desiredVz - p.vz;
+    const d = Math.hypot(ax, az);
+    const maxStep = this.cfg.playerAccel * dt;
+    if (d > maxStep && d > 0) {
+      p.vx += (ax / d) * maxStep;
+      p.vz += (az / d) * maxStep;
+    } else {
+      p.vx = desiredVx;
+      p.vz = desiredVz;
+    }
+
+    if (inp.j && p.onGround) {
+      p.vy = this.cfg.jumpVelocity;
+      p.onGround = false;
+      p.pose = 'jump';
+    }
+    if (!p.onGround) {
+      p.vy -= this.cfg.playerGravity * dt;
+      p.y += p.vy * dt;
+      if (p.y <= 0) {
+        p.y = 0;
+        p.vy = 0;
+        p.onGround = true;
+        p.pose = 'idle';
+      }
+    }
+
+    p.x = clamp(p.x + p.vx * dt, -5.6, 5.6);
+    const s = p.team === 0 ? 1 : -1;
+    p.z = s * clamp(s * (p.z + p.vz * dt), 0.35, 12.5);
+
+    const speed = Math.hypot(p.vx, p.vz);
+    if (p.poseT === 0) {
+      if (!p.onGround) p.pose = 'jump';
+      else p.pose = speed > 0.6 ? 'run' : 'idle';
+    }
+    if (speed > 0.3) p.yaw = Math.atan2(p.vx, p.vz);
+  }
+
+  stepBall(dt) {
+    const b = this.ball;
+    const g = this.cfg.ballGravity;
+    const n = Math.max(1, Math.ceil(dt / SUBSTEP));
+    const h = dt / n;
+    for (let i = 0; i < n; i++) {
+      b.px = b.x;
+      b.py = b.y;
+      b.pz = b.z;
+      integrate(b, h, g, this.cfg.drag);
+      this.collideNet(b);
+      if (b.y <= this.cfg.ballRadius) {
+        this.land(b);
+        return;
+      }
+      if (Math.abs(b.x) > 8.1) {
+        b.x = Math.sign(b.x) * 8.1;
+        b.vx *= -0.4;
+      }
+      if (b.z > 15.2 || b.z < -13.7) {
+        b.z = clamp(b.z, -13.7, 15.2);
+        b.vz *= -0.4;
+      }
+    }
+  }
+
+  collideNet(b) {
+    const crossed = (b.pz > 0 && b.z <= 0) || (b.pz < 0 && b.z >= 0);
+    if (!crossed) return;
+    if (Math.abs(b.x) > NET_HALF_W) return;
+    if (b.y > NET_H + this.cfg.ballRadius * 0.5) {
+      // Clean pass over the tape: the receiving side starts its three touches.
+      this.touches = [0, 0];
+      if (this.lastTouch) this.touches[this.lastTouch.team] = 1;
+      return;
+    }
+    // Into the net: kill most of the momentum, keep it on the side it came from.
+    b.z = b.pz;
+    b.vz *= -0.25;
+    b.vx *= 0.5;
+    b.vy *= 0.5;
+    this.emit({ ev: 'net' });
+  }
+
+  land(b) {
+    b.y = this.cfg.ballRadius;
+    b.vy = 0;
+    if (this.phase !== 'rally') {
+      // Loose ball during a point pause: bounce it out of the way.
+      b.vx *= 0.4;
+      b.vz *= 0.4;
+      b.vy = 0;
+      return;
+    }
+    const inBounds =
+      Math.abs(b.x) <= this.cfg.courtHalfWidth + this.cfg.ballRadius &&
+      Math.abs(b.z) <= this.cfg.courtHalfLength + this.cfg.ballRadius;
+    if (inBounds) {
+      const side = b.z > 0 ? 0 : 1;
+      this.point(1 - side, side === 0 ? 'landed in' : 'landed in');
+    } else {
+      const against = this.lastTouch ? this.lastTouch.team : this.serving;
+      this.point(1 - against, 'out');
+    }
+  }
+
+  // ---------------------------------------------------------------- bots
+
+  botThink(p, dt) {
+    p.botTimer -= dt;
+    const b = this.ball;
+    const s = p.team === 0 ? 1 : -1;
+
+    if (this.phase === 'serve') {
+      if (p.id === this.server && this.phaseT < this.cfg.serveTimeout - 0.8) {
+        p.input.a = 'serve';
+        p.input.mx = (Math.random() * 2 - 1) * 0.5;
+      }
+      return;
+    }
+    if (this.phase !== 'rally') {
+      p.input.mx = 0;
+      p.input.mz = 0;
+      return;
+    }
+
+    const pred = this.predictLanding(0.6);
+    const incoming = pred && (s > 0 ? pred.z > -0.2 : pred.z < 0.2) && pred.z !== null;
+    const teamMates = [...this.players.values()].filter((q) => q.team === p.team && q !== p);
+    const myDist = pred ? Math.hypot(pred.x - p.x, pred.z - p.z) : 99;
+    const closest = teamMates.every((q) => {
+      const d = pred ? Math.hypot(pred.x - q.x, pred.z - q.z) : 99;
+      return myDist <= d;
+    });
+
+    if (incoming && closest) {
+      const tx = pred.x;
+      const tz = pred.z;
+      const dx = tx - p.x;
+      const dz = tz - p.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 0.25) {
+        p.input.mx = clamp(dx / Math.max(d, 0.001), -1, 1);
+        p.input.mz = clamp(dz / Math.max(d, 0.001), -1, 1);
+      } else {
+        p.input.mx = 0;
+        p.input.mz = 0;
+      }
+      if (this.inReach(p) && this.canHit(p) && p.botTimer <= 0 && this.onSide(p)) {
+        const t = this.touches[p.team];
+        let kind = 'bump';
+        if (t === 1) kind = 'set';
+        if (t === 2) kind = b.y > 1.6 && Math.abs(p.z) < 4.2 ? 'spike' : 'bump';
+        p.input.a = kind;
+        p.input.mx = clamp((Math.random() * 2 - 1) * 0.6, -1, 1);
+        p.botTimer = 0.25 + Math.random() * 0.2;
+      }
+    } else {
+      const [hx, hz] = homeSpot(p.team, p.slot);
+      const dx = hx - p.x;
+      const dz = hz - p.z;
+      const d = Math.hypot(dx, dz);
+      if (d > 0.5) {
+        p.input.mx = clamp(dx / d, -1, 1) * 0.6;
+        p.input.mz = clamp(dz / d, -1, 1) * 0.6;
+      } else {
+        p.input.mx = 0;
+        p.input.mz = 0;
+      }
+    }
+  }
+
+  predictLanding(maxT = 1.4) {
+    const b = this.ball;
+    if (b.vy > 0.5) return null; // still rising, no landing point yet
+    const sim = { x: b.x, y: b.y, z: b.z, vx: b.vx, vy: b.vy, vz: b.vz };
+    let t = 0;
+    while (t < maxT) {
+      integrate(sim, SUBSTEP, this.cfg.ballGravity, this.cfg.drag);
+      t += SUBSTEP;
+      if (sim.y <= this.cfg.ballRadius) return { x: sim.x, z: sim.z, t };
+      if (Math.abs(sim.z) > 14) return null;
+    }
+    return null;
+  }
+
+  // ---------------------------------------------------------------- output
+
+  snapshot() {
+    const ps = [];
+    for (const p of this.players.values()) {
+      ps.push([
+        p.id,
+        round(p.x),
+        round(p.y),
+        round(p.z),
+        p.team,
+        p.pose,
+        round(p.yaw),
+        p.connected ? 1 : 0,
+      ]);
+    }
+    return {
+      t: 's',
+      tick: this.tick,
+      ts: Date.now(),
+      ph: this.phase,
+      sc: [...this.score],
+      sv: this.serving,
+      tc: [...this.touches],
+      srv: this.server,
+      b: [round(this.ball.x), round(this.ball.y), round(this.ball.z)],
+      bv: [round(this.ball.vx), round(this.ball.vy), round(this.ball.vz)],
+      p: ps,
+      ack: Object.fromEntries([...this.players.values()].map((p) => [p.id, p.lastSeq])),
+    };
+  }
+}
+
+function round(v) {
+  return Math.round(v * 1000) / 1000;
+}
+
+function integrate(o, h, g, drag) {
+  const speed = Math.hypot(o.vx, o.vy, o.vz);
+  const k = drag * speed;
+  o.vx -= o.vx * k * h;
+  o.vy -= (g + o.vy * k) * h;
+  o.vz -= o.vz * k * h;
+  o.x += o.vx * h;
+  o.y += o.vy * h;
+  o.z += o.vz * h;
+}

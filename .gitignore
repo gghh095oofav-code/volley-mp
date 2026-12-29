@@ -1,0 +1,4 @@
+gametest/
+node_modules/
+*.log
+.env

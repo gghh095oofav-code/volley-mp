@@ -1,0 +1,409 @@
+// End-to-end test: boots the real server, plays a match with two clients,
+// then checks reconnection, malformed input, auth and rate limiting.
+//
+//   node test/e2e.js
+//
+// Node 20+ only (uses the global WebSocket and fetch).
+
+import { spawn } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { Match } from '../src/sim.js';
+import { NetClient } from '../client/net-client.js';
+
+const PORT = 8200 + Math.floor(Math.random() * 200);
+const BASE = `http://127.0.0.1:${PORT}`;
+const WS = `ws://127.0.0.1:${PORT}/ws`;
+
+let pass = 0;
+let fail = 0;
+const failures = [];
+
+function check(name, ok, detail = '') {
+  if (ok) {
+    pass++;
+    console.log(`  PASS  ${name}`);
+  } else {
+    fail++;
+    failures.push(`${name}${detail ? ' — ' + detail : ''}`);
+    console.log(`  FAIL  ${name}${detail ? ' — ' + detail : ''}`);
+  }
+}
+
+function section(name) {
+  console.log(`\n== ${name}`);
+}
+
+async function waitFor(fn, timeoutMs = 5000, everyMs = 50) {
+  const start = Date.now();
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() - start > timeoutMs) return null;
+    await sleep(everyMs);
+  }
+}
+
+// ------------------------------------------------------------------ server
+
+const server = spawn(process.execPath, ['server.js'], {
+  cwd: new URL('..', import.meta.url).pathname,
+  env: {
+    ...process.env,
+    PORT: String(PORT),
+    LOG_LEVEL: 'error',
+    TICK_HZ: '40',
+    SNAPSHOT_HZ: '20',
+    TEAM_SIZE: '1',
+    SERVER_SECRET: 'test-secret-0123456789abcdef',
+    MAX_JOIN_ATTEMPTS_PER_MIN: '1000',
+    INPUT_RATE_PER_SEC: '40',
+    INPUT_BURST: '20',
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+let serverLog = '';
+server.stdout.on('data', (d) => (serverLog += d));
+server.stderr.on('data', (d) => (serverLog += d));
+
+async function stopServer() {
+  server.kill('SIGTERM');
+  await sleep(300);
+  if (!server.killed) server.kill('SIGKILL');
+}
+
+// ------------------------------------------------------------------ helpers
+
+function makeClient(name) {
+  const events = [];
+  const roomMsgs = [];
+  const errors = [];
+  const quality = [];
+  const statuses = [];
+  const client = new NetClient({
+    url: WS,
+    name,
+    pid: 'pid' + name.replace(/[^a-z0-9]/gi, '').toLowerCase() + Math.random().toString(16).slice(2, 8),
+    onEvent: (e) => events.push(e),
+    onPresence: (r) => { client.presenceReply = r; },
+    onRoom: (m) => roomMsgs.push(m),
+    onError: (e) => errors.push(e),
+    onQuality: (q) => quality.push(q),
+    onStatus: (s) => statuses.push(s),
+  });
+  const wrapper = { client, events, roomMsgs, errors, quality, statuses };
+  Object.defineProperty(wrapper, 'presence', { get: () => client.presenceReply });
+  return wrapper;
+}
+
+// A tiny autoplayer: chase the ball, press an action when it is in range.
+function drive(c, view) {
+  if (!view || !view.you) return;
+  const me = view.players.find((p) => p.id === view.you.id);
+  if (!me) return;
+  const ball = view.ball;
+  const dx = ball.x - me.x;
+  const dz = ball.z - me.z;
+  const d = Math.hypot(dx, dz);
+  if (view.phase === 'serve' && view.server === view.you.id) {
+    c.act('serve');
+    c.setMove(0.2, 0, false);
+    return;
+  }
+  if (view.phase !== 'rally') {
+    c.setMove(0, 0, false);
+    return;
+  }
+  const toward = d > 0.7 ? [dx / d, dz / d] : [0, 0];
+  c.setMove(toward[0], toward[1], ball.y > 1.9 && d < 2.2);
+  if (d < 1.1 && ball.y < 2.6) {
+    const touch = view.touches ? view.touches[view.you.team] : 0;
+    if (touch === 0) c.act('bump');
+    else if (touch === 1) c.act('set');
+    else c.act('spike');
+  }
+}
+
+function rawSocket() {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(WS);
+    const inbox = [];
+    ws.onmessage = (ev) => inbox.push(ev.data);
+    ws.onopen = () => resolve({ ws, inbox });
+    ws.onerror = () => reject(new Error('raw socket failed'));
+  });
+}
+
+// ------------------------------------------------------------------ run
+
+async function main() {
+  section('server boots');
+  const health = await waitFor(async () => {
+    try {
+      const r = await fetch(`${BASE}/health`);
+      return r.ok ? await r.json() : null;
+    } catch {
+      return null;
+    }
+  }, 10000);
+  check('health endpoint answers', !!health, health ? '' : serverLog.slice(-500));
+  if (!health) throw new Error('server did not start');
+
+  section('pure simulation (no network)');
+  {
+    const m = new Match({ teamSize: 2, bots: true });
+    m.addPlayer({ id: 'b1', name: 'b1', isBot: true, team: 0 });
+    m.addPlayer({ id: 'b2', name: 'b2', isBot: true, team: 0 });
+    m.addPlayer({ id: 'b3', name: 'b3', isBot: true, team: 1 });
+    m.addPlayer({ id: 'b4', name: 'b4', isBot: true, team: 1 });
+    m.maybeStart();
+    const dt = 1 / 40;
+    for (let i = 0; i < 40 * 90; i++) m.step(dt);
+    const finite = Number.isFinite(m.ball.x) && Number.isFinite(m.ball.y) && Number.isFinite(m.ball.z);
+    check('90 s of bot play keeps the ball finite', finite, `${m.ball.x},${m.ball.y},${m.ball.z}`);
+    check('bots score points', m.score[0] + m.score[1] > 0, `score ${m.score.join('-')}`);
+    check('phases advanced past lobby', m.phase !== 'lobby', m.phase);
+    check('touches never exceed 3', m.touches[0] <= 3 && m.touches[1] <= 3, JSON.stringify(m.touches));
+  }
+
+  section('auth');
+  {
+    const { ws, inbox } = await rawSocket();
+    await waitFor(() => inbox.length > 0, 3000);
+    check('server asks for hello', inbox.some((m) => m.includes('hello_required')));
+    ws.send(JSON.stringify({ t: 'create' }));
+    const gotErr = await waitFor(() => inbox.find((m) => m.includes('hello_required') && m.includes('error')) || inbox.find((m) => m.includes('"t":"error"')), 2000);
+    check('unauthenticated create is refused', !!gotErr);
+    ws.close();
+
+    const bad = await rawSocket();
+    bad.ws.send(JSON.stringify({ t: 'hello', token: 'not-a-real-token', protocol: 1 }));
+    const refused = await waitFor(() => bad.inbox.find((m) => m.includes('auth_failed')), 3000);
+    check('bad token is rejected', !!refused);
+    bad.ws.close();
+  }
+
+  section('friends: codes, presence, invites');
+  {
+    const C = makeClient('FriendC');
+    const D = makeClient('FriendD');
+    await C.client.connect();
+    await D.client.connect();
+    check('each player gets a friend code', /^[A-Z0-9]{6}$/.test(C.client.friendCode || '') && /^[A-Z0-9]{6}$/.test(D.client.friendCode || ''), `${C.client.friendCode}/${D.client.friendCode}`);
+    check('friend code alphabet excludes I O 0 1', !/[IO01]/.test((C.client.friendCode || '') + (D.client.friendCode || '')));
+
+    C.client.createRoom({ teamSize: 2 });
+    const cRoom = await waitFor(() => C.roomMsgs.find((m) => m.type === 'joined'), 5000);
+    check('inviter has a room', !!cRoom);
+
+    C.client.presence([D.client.friendCode, 'ZZZZZZ']);
+    const presenceReply = await waitFor(() => C.presence, 4000);
+    check('presence answers for a list of codes', !!presenceReply, JSON.stringify(presenceReply));
+    const onlineRow = presenceReply && presenceReply.find((r) => r.code === D.client.friendCode);
+    const ghost = presenceReply && presenceReply.find((r) => r.code === 'ZZZZZZ');
+    check('online friend reported online', !!onlineRow && onlineRow.online === true, JSON.stringify(onlineRow));
+    check('unknown code reported offline', !!ghost && ghost.online === false, JSON.stringify(ghost));
+
+    let inviteSeen = null;
+    D.client.handlers.invite = (m) => (inviteSeen = m);
+    let invitedAck = null;
+    C.client.handlers.invited = (m) => (invitedAck = m);
+    C.client.invite(D.client.friendCode);
+    const gotInvite = await waitFor(() => inviteSeen, 4000);
+    check('invite reaches the friend with the room code', !!gotInvite && gotInvite.room === cRoom.code, JSON.stringify(gotInvite));
+    const ack = await waitFor(() => invitedAck, 4000);
+    check('inviter is told the invite was delivered', !!ack && ack.code === D.client.friendCode, JSON.stringify(ack));
+
+    C.errors.length = 0;
+    C.client.invite('ZZZZZZ');
+    const offlineErr = await waitFor(() => C.errors.find((e) => e.code === 'invite_offline'), 4000);
+    check('inviting an offline friend says so', !!offlineErr);
+
+    D.client.joinRoom(gotInvite.room);
+    const dJoined = await waitFor(() => D.roomMsgs.find((m) => m.type === 'joined'), 5000);
+    check('invited friend joins with the room code', !!dJoined && dJoined.code === cRoom.code);
+    C.client.close();
+    D.client.close();
+  }
+
+  section('bots');
+  {
+    const E = makeClient('HumanE');
+    const F = makeClient('HumanF');
+    await E.client.connect();
+    await F.client.connect();
+    E.client.createRoom({ teamSize: 2, bots: true });
+    const eRoom = await waitFor(() => E.roomMsgs.find((m) => m.type === 'joined'), 5000);
+    F.client.joinRoom(eRoom.code);
+    await waitFor(() => F.roomMsgs.find((m) => m.type === 'joined'), 5000);
+    F.client.send({ t: 'team', team: 0 });
+    const bothSameTeam = await waitFor(() => {
+      const st = [...E.roomMsgs].reverse().find((m) => m.type === 'state');
+      const humans = st && st.players ? st.players.filter((p) => !p.bot) : [];
+      return humans.length === 2 && humans.every((p) => p.team === 0) ? st : null;
+    }, 5000);
+    check('both humans can be on the same side', !!bothSameTeam);
+    E.client.ready(true);
+    F.client.ready(true);
+    const botMatch = await waitFor(() => E.events.find((e) => e.ev === 'match_start'), 6000);
+    check('match starts with bots filling the other side', !!botMatch, JSON.stringify(botMatch));
+    const withBots = await waitFor(() => {
+      const st = [...E.roomMsgs].reverse().find((m) => m.type === 'state');
+      const bots = st && st.players ? st.players.filter((p) => p.bot) : [];
+      return bots.length === 2 ? st : null;
+    }, 5000);
+    check('two bots were added to the empty side', !!withBots);
+    const fourOnCourt = await waitFor(() => {
+      const snap = E.client.snapshots.at(-1);
+      return snap && snap.p.length === 4 ? snap : null;
+    }, 5000);
+    check('four players are in the authoritative match', !!fourOnCourt, fourOnCourt ? String(fourOnCourt.p.length) : 'no snapshot');
+    E.client.close();
+    F.client.close();
+
+    const G = makeClient('HumanG');
+    const H = makeClient('HumanH');
+    await G.client.connect();
+    await H.client.connect();
+    G.client.createRoom({ teamSize: 2, bots: true });
+    const gRoom = await waitFor(() => G.roomMsgs.find((m) => m.type === 'joined'), 5000);
+    H.client.joinRoom(gRoom.code);
+    await waitFor(() => H.roomMsgs.find((m) => m.type === 'joined'), 5000);
+    G.client.ready(true);
+    H.client.ready(true);
+    const splitMatch = await waitFor(() => G.events.find((e) => e.ev === 'match_start'), 6000);
+    check('match starts with humans on opposite sides', !!splitMatch);
+    const splitBots = await waitFor(() => {
+      const st = [...G.roomMsgs].reverse().find((m) => m.type === 'state');
+      const bots = st && st.players ? st.players.filter((p) => p.bot) : [];
+      return bots.length === 2 ? bots : null;
+    }, 5000);
+    check('bots fill the remaining slots on both sides', !!splitBots, JSON.stringify(splitBots));
+    G.client.close();
+    H.client.close();
+  }
+
+  section('two clients, one room');
+  const A = makeClient('Tester-A');
+  const B = makeClient('Tester-B');
+  await A.client.connect();
+  await B.client.connect();
+  check('both clients authenticated', A.client.status === 'ready' && B.client.status === 'ready', `${A.client.status}/${B.client.status}`);
+
+  A.client.createRoom({ teamSize: 1 });
+  const joined = await waitFor(() => A.roomMsgs.find((m) => m.type === 'joined'), 5000);
+  check('room created with a code', !!joined && /^[A-Z0-9]{6}$/.test(joined.code), joined ? joined.code : 'none');
+  const code = joined.code;
+
+  B.client.joinRoom(code);
+  const bJoined = await waitFor(() => B.roomMsgs.find((m) => m.type === 'joined'), 5000);
+  check('second client joined the same room', !!bJoined && bJoined.code === code);
+
+  const onDifferentTeams = bJoined.you.team !== joined.you.team;
+  check('teams are split', onDifferentTeams, `${joined.you.team} vs ${bJoined.you.team}`);
+
+  A.client.ready(true);
+  B.client.ready(true);
+  const started = await waitFor(() => A.events.find((e) => e.ev === 'match_start'), 5000);
+  check('match starts when both sides are ready', !!started);
+
+  const snapA = await waitFor(() => A.client.snapshots.length > 3, 3000);
+  check('snapshots arrive at the client', !!snapA, `${A.client.snapshots.length} buffered`);
+  const viewOk = await waitFor(() => {
+    const v = A.client.view(1 / 60);
+    return v && v.players.length === 2 ? v : null;
+  }, 4000);
+  check('client view has a ball and both players', !!viewOk, viewOk ? '' : JSON.stringify(A.client.view(1 / 60)));
+
+  section('authoritative play');
+  const startScores = JSON.stringify(A.client.snapshots.at(-1)?.sc || [0, 0]);
+  const t0 = Date.now();
+  let frames = 0;
+  while (Date.now() - t0 < 20000) {
+    const va = A.client.view(1 / 60);
+    const vb = B.client.view(1 / 60);
+    drive(A.client, va);
+    drive(B.client, vb);
+    frames++;
+    await sleep(16);
+  }
+  const lastSnap = A.client.snapshots.at(-1);
+  check('inputs kept flowing', A.client.seq > 200, `${A.client.seq} inputs sent`);
+  check('score changed during play', JSON.stringify(lastSnap.sc) !== startScores, `score ${lastSnap.sc.join('-')} (started ${startScores})`);
+  check('points were awarded to both teams or one cleanly', lastSnap.sc[0] + lastSnap.sc[1] >= 1, JSON.stringify(lastSnap.sc));
+  check('no client errors during play', A.errors.length === 0 && B.errors.length === 0, JSON.stringify([...A.errors, ...B.errors]).slice(0, 300));
+
+  const q = A.quality.at(-1);
+  check('quality metrics measured', !!q && typeof q.rtt === 'number' && typeof q.loss === 'number', JSON.stringify(q));
+
+  section('reconnection');
+  const beforeReconnect = B.client.you.id;
+  B.client.ws.close(); // simulate the phone losing signal
+  const reconnectSeen = await waitFor(() => B.statuses.find((s) => s.status === 'reconnecting'), 3000);
+  check('client notices the drop and starts reconnecting', !!reconnectSeen);
+  const resumed = await waitFor(() => B.roomMsgs.find((m) => m.type === 'resumed'), 15000);
+  check('client resumes the same player slot', !!resumed && B.client.you.id === beforeReconnect, resumed ? resumed.you.id : 'no resume');
+  const stillThere = A.client.view(1 / 60)?.players.some((p) => p.id === beforeReconnect);
+  check('opponent never left the match state', !!stillThere);
+
+  section('hostile input');
+  {
+    const { ws, inbox } = await rawSocket();
+    const tok = await (await fetch(`${BASE}/auth/session`, { method: 'POST', body: '{"name":"raw"}' })).json();
+    ws.send(JSON.stringify({ t: 'hello', token: tok.token, protocol: 1 }));
+    await waitFor(() => inbox.find((m) => m.includes('welcome')), 3000);
+    ws.send('this is not json');
+    const badJson = await waitFor(() => inbox.find((m) => m.includes('bad_json')), 2000);
+    check('malformed JSON is rejected', !!badJson);
+    ws.send(JSON.stringify({ t: 'i', seq: 1, mx: 99, mz: 0 }));
+    const badMove = await waitFor(() => inbox.find((m) => m.includes('bad_move')), 2000);
+    check('out-of-range movement is rejected', !!badMove);
+    ws.send(JSON.stringify({ t: 'join', code: 'ZZZZZZ' }));
+    const noRoom = await waitFor(() => inbox.find((m) => m.includes('no_such_room')), 2000);
+    check('unknown room code is refused', !!noRoom);
+
+    // Flood: the token bucket must start refusing.
+    for (let i = 0; i < 120; i++) ws.send(JSON.stringify({ t: 'i', seq: 100 + i, mx: 0.5, mz: 0, j: false }));
+    const limited = await waitFor(() => inbox.find((m) => m.includes('rate_limited')), 3000);
+    check('input flood is rate limited', !!limited);
+
+    // Keep breaking the protocol until the server hangs up.
+    for (let i = 0; i < 14; i++) ws.send(JSON.stringify({ t: 'nonsense' }));
+    const closed = await waitFor(() => ws.readyState === 3, 4000);
+    check('connection closed after repeated protocol errors', !!closed);
+  }
+
+  section('observability');
+  {
+    const h = await (await fetch(`${BASE}/health`)).json();
+    check('health reports rooms and players', typeof h.rooms === 'number' && typeof h.players === 'number', JSON.stringify(h));
+    const m = await (await fetch(`${BASE}/metrics`)).json();
+    check('metrics count protocol errors', m.counters.protocol_errors > 0, String(m.counters.protocol_errors));
+    check('metrics count rate limiting', m.counters.rate_limited > 0, String(m.counters.rate_limited));
+    check('metrics count inputs', m.counters.inputs > 100, String(m.counters.inputs));
+    check('tick timing recorded', m.timings.lastTickMs >= 0 && m.timings.maxTickMs >= 0, JSON.stringify(m.timings));
+    const prom = await (await fetch(`${BASE}/metrics?format=prometheus`)).text();
+    check('prometheus output present', prom.includes('volley_tick_last_ms'));
+    const info = await (await fetch(`${BASE}/info`)).json();
+    check('info endpoint describes the server', info.websocket === '/ws', JSON.stringify(info).slice(0, 120));
+  }
+
+  A.client.close();
+  B.client.close();
+  await sleep(300);
+
+  console.log(`\n${pass} passed, ${fail} failed`);
+  if (fail) {
+    console.log('\nFailures:');
+    for (const f of failures) console.log(` - ${f}`);
+    console.log('\nServer log tail:\n' + serverLog.slice(-2000));
+  }
+  await stopServer();
+  process.exit(fail ? 1 : 0);
+}
+
+main().catch(async (err) => {
+  console.error('\nTEST CRASHED:', err);
+  console.error(serverLog.slice(-3000));
+  await stopServer();
+  process.exit(1);
+});

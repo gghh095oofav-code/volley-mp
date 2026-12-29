@@ -1,0 +1,15 @@
+{
+  "name": "volley-mp",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Authoritative dedicated multiplayer server for Skyline Spike (com.volleyballpro.game)",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/e2e.js",
+    "bots": "node test/bots.js"
+  }
+}

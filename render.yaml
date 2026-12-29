@@ -1,0 +1,26 @@
+# Render blueprint for the free tier.
+# Push this repo to GitHub, then in Render: New > Blueprint > pick the repo.
+# Free plan, Singapore region, no credit card.
+services:
+  - type: web
+    name: volley-mp
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      # Generated once and kept by Render. Every friend code is derived from this,
+      # so do not regenerate it unless you want every code to change.
+      - key: SERVER_SECRET
+        generateValue: true
+      - key: LOG_LEVEL
+        value: info
+      - key: TEAM_SIZE
+        value: "2"
+      - key: MAX_ROOMS
+        value: "200"
+      - key: ALLOWED_ORIGINS
+        value: "*"
+      - key: NODE_ENV
+        value: production

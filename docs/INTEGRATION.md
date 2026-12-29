@@ -55,6 +55,8 @@ the same origin automatically, which is why the browser test client needs no con
   HUD and controls keep working.
 - Score, serving and phase come from the server. The client never decides a point.
 - Unused avatars (a 1v1 or 2v2 room inside a 4v4 court) are hidden.
+- The game's own TEAM A / TEAM B strip is hidden online, so the only score on screen
+  is the one in his match HUD.
 - Your own movement is predicted locally with the server's own constants and soft
   reconciled, so the stick answers immediately while the server stays authoritative.
 - Ball position is interpolated ~110 ms in the past, which is what makes a 20 Hz

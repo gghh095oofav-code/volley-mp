@@ -117,6 +117,9 @@ async function main() {
   const ballOk = await a.eval(`(function(){var v=window.SSNET.view; return Math.abs(ball.position.x - v.ball.x) < 0.4 && Math.abs(ball.position.z - v.ball.z) < 0.4;})()`);
   check('game ball follows the server ball', !!ballOk);
 
+  const boardOff = await a.eval('(function(){ try { return typeof drawBoard === "function" && drawBoard.__net === true && document.getElementById("score").style.display === "none"; } catch (e) { return false; } })()');
+  check('both game score displays are suppressed online (HUD strip and LED board)', !!boardOff);
+
   const visible = await a.eval('players.filter(function(q){return q.g.visible;}).length');
   check('unused avatars are hidden for a 1v1 room', visible === 2, String(visible));
 

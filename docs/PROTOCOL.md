@@ -39,7 +39,8 @@ origins work as well as `https://`.
 - `i` is the only high-frequency message: send it 20 times a second. `mx`/`mz` are
   -1..1, `j` is the jump button held, `a` is one action press per message:
   `serve`, `bump`, `set`, `spike`, `tip`, `block`. `seq` must increase.
-- `team` only while the room is in the lobby.
+- `team` only while the room is in the lobby. `join` is refused with `match_running`
+while a match is in `serve` or `rally`; resuming your own slot still works.
 
 ## Server → client
 

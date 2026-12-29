@@ -37,6 +37,8 @@
     if (!window.MPUI || !window.createSSAdapter) return false;
     if (NET.adapter) return true;
     NET.adapter = window.createSSAdapter({ url: window.SS_SERVER, name: localStorage.getItem('ss-mp-name') || 'Player' });
+    NET.adapter.on('room', function (r) { NET.room = r && r.code; });
+    NET.adapter.on('start', function () { enterMatch(); });
     window.MPUI.init({
       net: NET.adapter,
       onStart: function (cfg) {
@@ -61,7 +63,7 @@
   addMenuButton();
   setInterval(addMenuButton, 1000);
 
-  var saved = { tick: null, me: null };
+  var saved = { tick: null, me: null, drawBoard: null };
   var lastHud = '';
   var POSE_MAP = { idle: 'idle', run: 'idle', jump: 'jump', swing: 'swing', block: 'block', dive: 'dive' };
 
@@ -75,6 +77,10 @@
     on = true; score = [0, 0]; phase = 'serve'; taker = null;
     if ($('menu')) $('menu').classList.add('hide');
     if ($('hud')) $('hud').className = '';
+    // One score on screen: his HUD shows BLUE/RED, so the game's own strip goes away
+    // and the in-world LED board stops showing TEAM A / TEAM B.
+    if ($('score')) $('score').style.display = 'none';
+    suppressBoard();
     try { PH.at.length = 0; } catch (e) {}
     NET.localSlot = NET.you.team * 4 + NET.you.slot;
     if (!saved.me) saved.me = me;
@@ -89,8 +95,41 @@
     if (saved.tick) tick = saved.tick;
     if (saved.me) me = saved.me;
     for (var i = 0; i < players.length; i++) players[i].g.visible = true;
+    if ($('score')) $('score').style.display = '';
+    restoreBoard();
     if (typeof menu === 'function') menu();
     NET.view = null; NET.client = null; NET.you = null;
+  }
+
+  // The stadium board is drawn on a canvas, so hiding the HUD div is not enough.
+  // Online it shows the fixture, not a second score.
+  function suppressBoard() {
+    if (typeof drawBoard !== 'function' || drawBoard.__net) return;
+    saved.drawBoard = drawBoard;
+    drawBoard = function () {
+      try {
+        var c = boardCanvas.getContext('2d');
+        c.fillStyle = '#07090d';
+        c.fillRect(0, 0, 512, 192);
+        c.textAlign = 'center';
+        c.textBaseline = 'alphabetic';
+        c.font = '800 30px Arial';
+        c.fillStyle = '#5b626b';
+        c.fillText('SKYLINE SPIKE', 256, 60);
+        c.font = '900 64px "Courier New",monospace';
+        c.fillStyle = '#767d86';
+        c.fillText('ONLINE', 256, 140);
+        boardTex.needsUpdate = true;
+      } catch (e) { /* the board is decoration; never break a frame for it */ }
+    };
+    drawBoard.__net = true;
+  }
+
+  function restoreBoard() {
+    if (!saved.drawBoard) return;
+    drawBoard = saved.drawBoard;
+    saved.drawBoard = null;
+    try { drawBoard(score[0], score[1], serving); } catch (e) {}
   }
 
   function netTick(dt) {

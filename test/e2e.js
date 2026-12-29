@@ -306,6 +306,16 @@ async function main() {
   const started = await waitFor(() => A.events.find((e) => e.ev === 'match_start'), 5000);
   check('match starts when both sides are ready', !!started);
 
+  {
+    // A room must not gain a player mid-rally.
+    const Late = makeClient('LateJoiner');
+    await Late.client.connect();
+    Late.client.joinRoom(code);
+    const refused = await waitFor(() => Late.errors.find((e) => e.code === 'match_running'), 5000);
+    check('joining a room mid-match is refused with match_running', !!refused, JSON.stringify(Late.errors));
+    Late.client.close();
+  }
+
   const snapA = await waitFor(() => A.client.snapshots.length > 3, 3000);
   check('snapshots arrive at the client', !!snapA, `${A.client.snapshots.length} buffered`);
   const viewOk = await waitFor(() => {

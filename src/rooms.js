@@ -553,6 +553,13 @@ export class RoomManager {
 
   #enter(conn, room, name) {
     if (conn.data.room && conn.data.room !== room) this.leave(conn);
+    // A room must not gain a player mid-rally: teams and slots are locked while
+    // the match is running. Resuming your own slot is a different path and still works.
+    if (room.match.phase === 'rally' || room.match.phase === 'serve') {
+      this.metrics.inc('joins_rejected');
+      conn.send(errorMessage('match_running', 'that match has already started'));
+      return;
+    }
     const res = room.addHuman(conn, name, conn.data.friendCode);
     if (!res.ok) {
       this.metrics.inc('joins_rejected');

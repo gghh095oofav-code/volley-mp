@@ -207,6 +207,7 @@ export class Room {
           mode: s.mode || null,
           team: p ? p.team : 0,
           slot: p ? p.slot : 0,
+          pos: p ? p.pos : 0,
           connected: s.isBot || !!(s.conn && s.conn.readyState === 'open'),
           ready: s.isBot || s.ready,
           bot: !!s.isBot,

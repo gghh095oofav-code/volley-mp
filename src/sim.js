@@ -207,7 +207,16 @@ export class Match {
     if (!p) return;
     this.players.delete(id);
     this.emit({ ev: 'leave', id, name: p.name });
-    if (this.server === id) this.server = null;
+    if (this.server === id) {
+      // The serving player is gone, so the toss in the air belongs to nobody.
+      // Drop it and hand the serve to the next player on that side (or end the
+      // match if the side is empty). Leaving a stale id here used to make every
+      // later tick throw, which froze the whole room.
+      this.server = null;
+      this.tossing = false;
+      this.tossDelay = this.cfg.tossDelay;
+      if (this.phase === 'serve') this.newServe();
+    }
     if (this.phase === 'rally' || this.phase === 'serve' || this.phase === 'countdown') this.checkRoster();
   }
 
@@ -300,7 +309,13 @@ export class Match {
       return;
     }
     const server = this.serverOf(team) || roster[0];
+    if (!server) {
+      this.finish(1 - team, 'no players');
+      return;
+    }
     this.server = server.id;
+    this.tossing = false;
+    this.tossDelay = this.cfg.tossDelay;
     for (const p of this.players.values()) {
       // Both formations come from the rotation position, so they follow a
       // side-out: the serving side waits in its attack shape, the receiving side
@@ -355,6 +370,8 @@ export class Match {
       p.input.a = null;
     }
     this.server = null;
+    this.tossing = false;
+    this.tossDelay = this.cfg.tossDelay;
     const b = this.ball;
     b.x = 0;
     b.y = 1.35;
@@ -387,6 +404,11 @@ export class Match {
   // hits it by the time it comes back down, the serve fires on its own, the same
   // way the offline game auto-hits a toss.
   stepToss(dt, server) {
+    if (!server) {
+      // Nobody is there to strike it: cancel the toss rather than throw.
+      this.tossing = false;
+      return;
+    }
     const b = this.ball;
     const g = this.cfg.ballGravity;
     if (server) {
@@ -448,7 +470,7 @@ export class Match {
   }
 
   serve(p, aimX, aimZ) {
-    if (this.phase !== 'serve' || p.id !== this.server) return false;
+    if (this.phase !== 'serve' || !p || p.id !== this.server) return false;
     // Defence in depth: if he somehow left the service area, put him back behind
     // the line before the ball is struck.
     if (Math.abs(p.z) < this.cfg.courtHalfLength || Math.abs(p.x) > this.cfg.courtHalfWidth) {
@@ -471,6 +493,7 @@ export class Match {
     if (this.finished) return;
     this.finished = true;
     this.phase = 'ended';
+    this.tossing = false;
     this.phaseT = 0;
     this.emit({ ev: 'match_end', winner, score: [...this.score], reason: why });
   }
@@ -724,6 +747,12 @@ export class Match {
     if (this.phase === 'serve') {
       this.phaseT -= dt;
       const server = this.players.get(this.server);
+      if (!server) {
+        // The serving player left and nothing re-seated him: start the serve over.
+        this.tossing = false;
+        this.newServe();
+        return;
+      }
       if (!this.tossing) {
         this.tossDelay -= dt;
         this.holdBall();

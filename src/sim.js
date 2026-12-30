@@ -176,6 +176,15 @@ export class Match {
     if (this.phase === 'rally' || this.phase === 'serve' || this.phase === 'countdown') this.checkRoster();
   }
 
+  // A player renamed themselves; the room rebroadcasts and every client relabels.
+  setName(id, name) {
+    const p = this.players.get(id);
+    if (!p || !name || p.name === name) return false;
+    p.name = name;
+    this.emit({ ev: 'name', id, name });
+    return true;
+  }
+
   setConnected(id, connected) {
     const p = this.players.get(id);
     if (p) p.connected = connected;
@@ -191,6 +200,8 @@ export class Match {
     p.input.mx = input.mx;
     p.input.mz = input.mz;
     p.input.j = input.j === true;
+    if (typeof input.ax === 'number') p.input.ax = input.ax;
+    if (typeof input.az === 'number') p.input.az = input.az;
     if (input.a) p.input.a = input.a;
     return true;
   }
@@ -368,11 +379,12 @@ export class Match {
     b.pz = b.z;
   }
 
-  serve(p, aimX) {
+  serve(p, aimX, aimZ) {
     if (this.phase !== 'serve' || p.id !== this.server) return false;
     this.tossing = false;
     const s = p.team === 0 ? 1 : -1;
-    const target = [clamp(aimX * 3.6, -3.6, 3.6), this.cfg.ballRadius, -6.2 * s];
+    const len = clamp(typeof aimZ === 'number' ? aimZ : 0, -1, 1);
+    const target = [clamp(aimX * 3.6, -3.6, 3.6), this.cfg.ballRadius, -(6.2 - 2.2 * len) * s];
     this.launch(target, 1.25, p, 'serve');
     this.phase = 'rally';
     this.phaseT = 0;
@@ -447,6 +459,39 @@ export class Match {
 
   // ---------------------------------------------------------------- hitting
 
+  // Rules for the named actions. Returns null when the action is legal, or the
+  // reason it is not, so the client can show it instead of guessing.
+  actionReject(p, act) {
+    const t = this.touches[p.team];
+    const b = this.ball;
+    const front = Math.abs(p.z) < 4.5;
+    switch (act) {
+      case 'serve':
+        return p.id === this.server ? null : 'only the serving player can serve';
+      case 'set':
+        return t === 1 ? null : `set is the second touch, this is touch ${t + 1}`;
+      case 'spike':
+        if (t === 2) return null;
+        if (b.y > this.cfg.netHeight && front) return null;
+        return `spike needs the third touch or a ball above the tape in the front court, this is touch ${t + 1}`;
+      case 'block':
+        if (Math.abs(p.z) > 2.2) return 'block only works at the net';
+        if (this.lastTouch && this.lastTouch.team === p.team) return 'nothing to block, the ball is not coming from them';
+        if (b.y < this.cfg.netHeight * 0.6) return 'block needs the ball above the tape';
+        return null;
+      case 'tip':
+      case 'dig':
+      case 'bump':
+        return null;
+      default:
+        return 'unknown action';
+    }
+  }
+
+  rejectAction(p, act, reason) {
+    this.emit({ ev: 'action_rejected', id: p.id, action: act, reason });
+  }
+
   canHit(p) {
     if (p.cooldown > 0) return false;
     if (this.lastTouch && this.lastTouch.id === p.id) return false;
@@ -472,47 +517,54 @@ export class Match {
     return b.z <= 0.35;
   }
 
-  doHit(p, kind, aimX) {
+  // A named action with two aim axes: aimX is lateral, aimZ is length
+  // (-1 short .. 1 deep). Every action places its own target from both.
+  doHit(p, kind, aimX, aimZ) {
     const s = p.team === 0 ? 1 : -1;
     const b = this.ball;
     const aim = clamp(aimX, -1, 1);
+    const len = clamp(typeof aimZ === 'number' ? aimZ : 0, -1, 1);
     let target;
     let time;
-    let out = kind;
+    let out = kind === 'dig' ? 'bump' : kind;
     switch (kind) {
+      case 'dig':
       case 'bump':
-        target = [aim * 1.8, 3.0, 3.1 * s];
+        // First touch: length lifts it deeper or drops it short of the net.
+        target = [aim * 1.8, 3.0, (3.1 - 1.1 * len) * s];
         time = 1.15;
         break;
       case 'set':
-        target = [aim * 2.6, 3.15, 1.15 * s];
-        time = 0.9;
+        // Short set lands tight to the net, deep set lands near the attack line.
+        target = [aim * 2.6, 3.15, (1.15 - 1.0 * len) * s];
+        time = 0.9 - 0.08 * len;
         break;
       case 'spike':
-        target = [aim * 3.4, this.cfg.ballRadius, -3.4 * s];
-        time = 0.62;
+        // len +1 sends it deep, -1 drops it just over the net.
+        target = [aim * 3.4, this.cfg.ballRadius, -(3.4 + 1.6 * len) * s];
+        time = 0.62 - 0.08 * len;
         break;
       case 'tip':
-        target = [aim * 2.0, this.cfg.ballRadius, -1.5 * s];
+        target = [aim * 2.0, this.cfg.ballRadius, -(1.5 + 0.7 * len) * s];
         time = 0.95;
         break;
       case 'block':
-        target = [aim * 1.6, this.cfg.ballRadius, -2.2 * s];
+        target = [aim * 1.6, this.cfg.ballRadius, -(2.2 + 0.8 * len) * s];
         time = 0.7;
         break;
       default:
-        target = [aim * 1.8, 3.0, 3.1 * s];
+        target = [aim * 1.8, 3.0, (3.1 - 1.1 * len) * s];
         time = 1.15;
         out = 'bump';
     }
     // A spike from your own backcourt is just a hard drive; keep it legal.
     if (out === 'spike' && Math.abs(p.z) > 5.5) {
-      target = [aim * 3.0, this.cfg.ballRadius, -5.0 * s];
+      target = [aim * 3.0, this.cfg.ballRadius, -(5.0 + 1.5 * len) * s];
       time = 0.8;
     }
-    if (out === 'spike' && b.y < 1.4) out = 'bump';
     if (out === 'spike' && b.y < 1.4) {
-      target = [aim * 1.8, 3.0, 3.1 * s];
+      out = 'bump';
+      target = [aim * 1.8, 3.0, (3.1 - 1.1 * len) * s];
       time = 1.15;
     }
     this.touches[p.team]++;
@@ -554,19 +606,31 @@ export class Match {
       }
     }
 
-    // Actions.
+    // Actions. The client asks for a named action; the server rules on it. An
+    // illegal action is refused with a reason and changes nothing: the ball, the
+    // touch count and the cooldown are all untouched.
     for (const p of this.players.values()) {
       const act = p.input.a;
       if (!act) continue;
       p.input.a = null;
       if (this.phase === 'serve') {
-        if (act === 'serve' && p.id === this.server) this.serve(p, p.input.mx);
+        if (act === 'serve') {
+          if (p.id === this.server) this.serve(p, p.input.mx, p.input.az);
+          else this.rejectAction(p, act, 'only the serving player can serve');
+        } else {
+          this.rejectAction(p, act, 'the ball is not in play yet, only serve works');
+        }
         continue;
       }
       if (this.phase !== 'rally') continue;
-      if (!this.inReach(p) || !this.onSide(p)) continue;
-      if (!this.canHit(p)) continue;
-      this.doHit(p, act, p.input.mx);
+      // Out of reach is timing, not legality: the press simply does not land.
+      if (!this.inReach(p) || !this.onSide(p) || !this.canHit(p)) continue;
+      const why = this.actionReject(p, act);
+      if (why) {
+        this.rejectAction(p, act, why);
+        continue;
+      }
+      this.doHit(p, act, p.input.mx, p.input.az);
     }
 
     if (this.phase === 'serve') {
@@ -839,6 +903,7 @@ export class Match {
         p.pose,
         round(p.yaw),
         p.connected ? 1 : 0,
+        p.slot,
       ]);
     }
     return {

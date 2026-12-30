@@ -3,11 +3,23 @@
 
 export const PROTOCOL_VERSION = 1;
 
-const ACTIONS = new Set(['serve', 'bump', 'set', 'spike', 'tip', 'block']);
+const ACTIONS = new Set(['serve', 'bump', 'set', 'spike', 'tip', 'block', 'dig']);
 
 function isNum(v) {
   return typeof v === 'number' && Number.isFinite(v);
 }
+
+// Display names come from the player's own profile screen: trim, drop control
+// characters, cap the length so a silly name cannot break a HUD, and fall back to
+// a placeholder when nothing usable is left.
+export const NAME_MAX = 16;
+export function cleanName(raw) {
+  if (typeof raw !== 'string') return null;
+  const flat = raw.replace(/[\u0000-\u001f\u007f]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!flat) return null;
+  return flat.slice(0, NAME_MAX);
+}
+export const MODES = new Set(['touch', 'tilt', 'stick', 'keyboard']);
 
 function isAxis(v) {
   return isNum(v) && v >= -1 && v <= 1;
@@ -29,13 +41,14 @@ export function parseClientMessage(raw) {
     case 'hello': {
       if (typeof msg.token !== 'string' || msg.token.length > 2048) return { ok: false, error: 'bad_token' };
       if (msg.protocol !== undefined && msg.protocol !== PROTOCOL_VERSION) return { ok: false, error: 'bad_protocol' };
-      const name = typeof msg.name === 'string' ? msg.name.slice(0, 24) : undefined;
+      const name = cleanName(msg.name) || undefined;
+      const mode = typeof msg.mode === 'string' && MODES.has(msg.mode) ? msg.mode : undefined;
       let pid;
       if (msg.pid !== undefined && msg.pid !== null) {
         if (typeof msg.pid !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(msg.pid)) return { ok: false, error: 'bad_pid' };
         pid = msg.pid;
       }
-      return { ok: true, msg: { t, token: msg.token, name, pid } };
+      return { ok: true, msg: { t, token: msg.token, name, pid, mode } };
     }
     case 'create': {
       const teamSize = msg.teamSize === undefined ? undefined : Number(msg.teamSize);
@@ -91,7 +104,20 @@ export function parseClientMessage(raw) {
       const act = msg.a === undefined || msg.a === null ? null : String(msg.a);
       if (act !== null && !ACTIONS.has(act)) return { ok: false, error: 'bad_action' };
       if (msg.j !== undefined && typeof msg.j !== 'boolean') return { ok: false, error: 'bad_jump' };
-      return { ok: true, msg: { t, seq: msg.seq, mx: msg.mx, mz: msg.mz, j: msg.j === true, a: act } };
+      // Aim: ax is lateral (-1 left .. 1 right), az is length (-1 short .. 1 deep).
+      // Both are optional; a client that sends neither keeps the old behaviour.
+      const ax = msg.ax === undefined || msg.ax === null ? null : msg.ax;
+      const az = msg.az === undefined || msg.az === null ? null : msg.az;
+      if (ax !== null && !isAxis(ax)) return { ok: false, error: 'bad_aim' };
+      if (az !== null && !isAxis(az)) return { ok: false, error: 'bad_aim' };
+      return { ok: true, msg: { t, seq: msg.seq, mx: msg.mx, mz: msg.mz, j: msg.j === true, a: act, ax, az } };
+    }
+    case 'profile': {
+      const name = msg.name === undefined ? undefined : cleanName(msg.name);
+      if (msg.mode !== undefined && (typeof msg.mode !== 'string' || !MODES.has(msg.mode))) return { ok: false, error: 'bad_mode' };
+      const mode = msg.mode;
+      if (name === undefined && mode === undefined) return { ok: false, error: 'bad_profile' };
+      return { ok: true, msg: { t, name, mode } };
     }
     case 'ping': {
       if (!isNum(msg.ts)) return { ok: false, error: 'bad_ts' };
@@ -108,6 +134,7 @@ export function parseClientMessage(raw) {
   }
 }
 
-export function errorMessage(code, message) {
-  return JSON.stringify({ t: 'error', code, message });
+export function errorMessage(code, message, extra) {
+  // extra carries optional detail such as the action that was refused.
+  return JSON.stringify({ t: 'error', code, message, ...(extra || {}) });
 }

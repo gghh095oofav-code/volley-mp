@@ -45,6 +45,36 @@ export const DEFAULT_SIM = {
 const SUBSTEP = 1 / 90;
 const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
 
+// Rotation positions, one per player on a side, however many there are. The
+// player at position 0 serves; a side-out moves everyone one position on.
+function attackSpot(team, pos, teamSize) {
+  const s = team === 0 ? 1 : -1;
+  const bySize = {
+    1: [[0, 3.0]],
+    2: [[0, 1.2], [0, 3.0]],
+    3: [[-2.2, 1.0], [2.2, 1.4], [0, 3.4]],
+    4: [[-2.2, 1.0], [2.2, 1.2], [0, 3.6], [0, 5.4]],
+  };
+  const spots = bySize[teamSize] || bySize[4];
+  const [x, z] = spots[pos % spots.length];
+  return [x, z * s];
+}
+
+// Where the receiving side stands: nobody at the net. Short players stay in
+// front of the deep ones, and the whole line sits behind the attack line.
+function receiveSpot(team, slot, teamSize) {
+  const s = team === 0 ? 1 : -1;
+  const bySize = {
+    1: [[0, 5.6]],
+    2: [[-2.2, 5.2], [2.2, 5.0]],
+    3: [[-2.6, 4.8], [0, 5.8], [2.6, 4.8]],
+    4: [[-2.6, 4.6], [2.6, 4.6], [-1.2, 6.6], [1.2, 6.6]],
+  };
+  const spots = bySize[teamSize] || bySize[4];
+  const [x, z] = spots[slot % spots.length];
+  return [x, z * s];
+}
+
 function homeSpot(team, slot) {
   // Same formation the client uses: two close to the net, two deep.
   const s = team === 0 ? 1 : -1;
@@ -97,12 +127,17 @@ export class Match {
       s = 0;
       while (used.has(s) && s < 4) s++;
     }
-    const [x, z] = homeSpot(t, s);
+    // Rotation position: the lowest one free on this side.
+    const usedPos = new Set([...this.players.values()].filter((q) => q.team === t).map((q) => q.pos));
+    let pos = 0;
+    while (usedPos.has(pos) && pos < this.cfg.teamSize) pos++;
+    const [x, z] = attackSpot(t, pos, this.cfg.teamSize);
     const p = {
       id,
       name,
       team: t,
       slot: s,
+      pos,
       isBot,
       x,
       y: 0,
@@ -264,10 +299,15 @@ export class Match {
       this.finish(1 - team, 'no players');
       return;
     }
-    const server = roster.find((p) => p.connected) || roster[0];
+    const server = this.serverOf(team) || roster[0];
     this.server = server.id;
     for (const p of this.players.values()) {
-      const [hx, hz] = homeSpot(p.team, p.slot);
+      // Both formations come from the rotation position, so they follow a
+      // side-out: the serving side waits in its attack shape, the receiving side
+      // takes its receive formation.
+      const [hx, hz] = p.team === team
+        ? attackSpot(p.team, p.pos, this.cfg.teamSize)
+        : receiveSpot(p.team, p.pos, this.cfg.teamSize);
       p.x = hx;
       p.z = hz;
       p.y = 0;
@@ -278,9 +318,7 @@ export class Match {
       p.cooldown = 0;
       p.input.a = null;
     }
-    const s = team === 0 ? 1 : -1;
-    server.x = 1.5 * s;
-    server.z = 11.5 * s;
+    this.placeServer();
     this.holdBall();
     this.emit({ ev: 'serve_ready', team, server: server.id });
   }
@@ -305,7 +343,7 @@ export class Match {
   // Everyone to their home spot, ball parked at the net, no server yet.
   lineUp() {
     for (const p of this.players.values()) {
-      const [hx, hz] = homeSpot(p.team, p.slot);
+      const [hx, hz] = attackSpot(p.team, p.pos, this.cfg.teamSize);
       p.x = hx;
       p.z = hz;
       p.y = 0;
@@ -365,6 +403,36 @@ export class Match {
     }
   }
 
+  // Move every player on a side one rotation position on.
+  rotate(team) {
+    const roster = [...this.players.values()].filter((p) => p.team === team);
+    if (roster.length === 0) return;
+    const size = this.cfg.teamSize;
+    for (const p of roster) p.pos = (p.pos + 1) % size;
+    const order = [...roster].sort((a, b) => a.pos - b.pos).map((p) => p.id);
+    this.emit({ ev: 'rotation', team, order });
+  }
+
+  // The player at position 0 serves; if that seat is empty, the next one does.
+  serverOf(team) {
+    const roster = [...this.players.values()].filter((p) => p.team === team);
+    if (roster.length === 0) return null;
+    roster.sort((a, b) => a.pos - b.pos);
+    return roster[0];
+  }
+
+  // Put the serving player at the service spot behind his own end line.
+  placeServer() {
+    const server = this.players.get(this.server);
+    if (!server) return;
+    const s = server.team === 0 ? 1 : -1;
+    server.x = 1.5 * s;
+    server.z = (this.cfg.courtHalfLength + 2.5) * s;
+    server.y = 0;
+    server.vx = server.vy = server.vz = 0;
+    server.onGround = true;
+  }
+
   holdBall() {
     const server = this.players.get(this.server);
     const b = this.ball;
@@ -381,6 +449,11 @@ export class Match {
 
   serve(p, aimX, aimZ) {
     if (this.phase !== 'serve' || p.id !== this.server) return false;
+    // Defence in depth: if he somehow left the service area, put him back behind
+    // the line before the ball is struck.
+    if (Math.abs(p.z) < this.cfg.courtHalfLength || Math.abs(p.x) > this.cfg.courtHalfWidth) {
+      this.placeServer();
+    }
     this.tossing = false;
     const s = p.team === 0 ? 1 : -1;
     const len = clamp(typeof aimZ === 'number' ? aimZ : 0, -1, 1);
@@ -404,7 +477,11 @@ export class Match {
 
   point(team, why) {
     this.score[team]++;
+    // Gaining the serve is a side-out: that side rotates one position and the
+    // player who arrives at position 0 serves next.
+    const sideOut = this.serving !== team;
     this.serving = team;
+    if (sideOut) this.rotate(team);
     this.phase = 'point';
     this.phaseT = this.cfg.pointPause;
     this.emit({ ev: 'point', team, score: [...this.score], why });
@@ -467,7 +544,10 @@ export class Match {
     const front = Math.abs(p.z) < 4.5;
     switch (act) {
       case 'serve':
-        return p.id === this.server ? null : 'only the serving player can serve';
+        if (p.id !== this.server) return 'only the serving player can serve';
+        if (Math.abs(p.z) < this.cfg.courtHalfLength) return 'serve from behind the end line';
+        if (Math.abs(p.x) > this.cfg.courtHalfWidth) return 'serve from inside the court width';
+        return null;
       case 'set':
         return t === 1 ? null : `set is the second touch, this is touch ${t + 1}`;
       case 'spike':
@@ -593,6 +673,13 @@ export class Match {
 
     // Movement first, so a hit this tick uses where the player actually is.
     for (const p of this.players.values()) {
+      // The server stays behind the end line until the ball is struck, so a serve
+      // can never be taken from the middle of the court.
+      if (this.phase === 'serve' && p.id === this.server) {
+        p.input.mx = 0;
+        p.input.mz = 0;
+        p.input.j = false;
+      }
       if (!p.connected && !p.isBot) {
         p.input.mx = 0;
         p.input.mz = 0;
@@ -615,8 +702,9 @@ export class Match {
       p.input.a = null;
       if (this.phase === 'serve') {
         if (act === 'serve') {
-          if (p.id === this.server) this.serve(p, p.input.mx, p.input.az);
-          else this.rejectAction(p, act, 'only the serving player can serve');
+          const whyServe = this.actionReject(p, act);
+          if (whyServe) this.rejectAction(p, act, whyServe);
+          else this.serve(p, p.input.mx, p.input.az);
         } else {
           this.rejectAction(p, act, 'the ball is not in play yet, only serve works');
         }
@@ -832,8 +920,13 @@ export class Match {
         tx = bx;
         tz = bz;
         speed = 0.95;
+      } else if (this.touches[p.team] >= 1) {
+        // Second or third touch coming: take the attack zone near the net.
+        tx = clamp(bx * 0.4, -2.4, 2.4);
+        tz = 2.0 * s;
+        speed = 0.8;
       } else {
-        // Cover the space behind the player taking the ball.
+        // Cover the space behind the player taking the first ball.
         tx = bx * 0.5 + (bx >= 0 ? -2.2 : 2.2);
         tz = bz + 2.4 * s;
         speed = 0.7;
@@ -904,6 +997,7 @@ export class Match {
         round(p.yaw),
         p.connected ? 1 : 0,
         p.slot,
+        p.pos,
       ]);
     }
     return {

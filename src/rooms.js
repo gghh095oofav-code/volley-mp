@@ -2,7 +2,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { Match, DEFAULT_SIM } from './sim.js';
-import { parseClientMessage, errorMessage, PROTOCOL_VERSION } from './protocol.js';
+import { parseClientMessage, errorMessage, PROTOCOL_VERSION, cleanName } from './protocol.js';
 import { deriveFriendCode, newPid, validPid } from './identity.js';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -42,7 +42,7 @@ export class Room {
     return this.humans.filter((s) => s.conn && s.conn.readyState === 'open');
   }
 
-  addHuman(conn, name, friendCode) {
+  addHuman(conn, name, friendCode, mode) {
     const teamSize = this.match.cfg.teamSize;
     if (this.humans.length >= teamSize * 2) return { ok: false, error: 'room_full' };
     const playerId = id('p');
@@ -51,7 +51,8 @@ export class Room {
     if (!player) return { ok: false, error: 'room_full' };
     this.slots.set(playerId, {
       id: playerId,
-      name,
+      name: name || 'Player',
+      mode: mode || null,
       friendCode,
       resumeToken,
       conn,
@@ -202,7 +203,8 @@ export class Room {
         return {
           id: s.id,
           code: s.friendCode || null,
-          name: s.name,
+          name: s.name || 'Player',
+          mode: s.mode || null,
           team: p ? p.team : 0,
           slot: p ? p.slot : 0,
           connected: s.isBot || !!(s.conn && s.conn.readyState === 'open'),
@@ -234,6 +236,16 @@ export class Room {
         if (e.ev === 'point') this.metrics.inc('points');
         // The toss result belongs in room state too, so every client can show it.
         if (e.ev === 'coin_toss') this.broadcast(this.roomState());
+        // A refused action goes back to the player who asked, with the reason.
+        if (e.ev === 'action_rejected') {
+          const slot = this.slots.get(e.id);
+          const conn = slot && slot.conn;
+          if (conn && conn.readyState === 'open') {
+            this.metrics.inc('actions_rejected');
+            // Plain object: this.send() stringifies, so do not pre-encode it.
+            this.send(conn, { t: 'error', code: 'bad_action', message: e.reason, action: e.action });
+          }
+        }
         if (e.ev === 'match_end') {
           this.metrics.inc('matches_finished');
           // A rematch needs everyone to press Ready again.
@@ -350,7 +362,8 @@ export class RoomManager {
         return;
       }
       conn.data.authed = true;
-      conn.data.name = msg.name || res.name;
+      conn.data.name = cleanName(msg.name) || cleanName(res.name) || 'Player';
+      conn.data.mode = msg.mode || null;
       // Identity: the client's stored pid, or a fresh one it should keep.
       const pid = validPid(msg.pid) ? msg.pid : newPid();
       conn.data.pid = pid;
@@ -446,6 +459,22 @@ export class RoomManager {
         const room = conn.data.room;
         if (!room) return;
         room.setReady(conn, msg.ready);
+        return;
+      }
+      case 'profile': {
+        if (msg.name !== undefined) conn.data.name = cleanName(msg.name) || conn.data.name;
+        if (msg.mode !== undefined) conn.data.mode = msg.mode || null;
+        const room = conn.data.room;
+        if (room) {
+          const slot = room.slots.get(conn.data.playerId);
+          if (slot) {
+            if (msg.name !== undefined) slot.name = conn.data.name;
+            slot.mode = conn.data.mode;
+          }
+          if (conn.data.playerId) room.match.setName(conn.data.playerId, conn.data.name);
+          room.broadcast(room.roomState());
+        }
+        conn.send(JSON.stringify({ t: 'profile', name: conn.data.name, mode: conn.data.mode }));
         return;
       }
       case 'bots': {
@@ -567,7 +596,7 @@ export class RoomManager {
       conn.send(errorMessage('match_running', 'that match has already started'));
       return;
     }
-    const res = room.addHuman(conn, name, conn.data.friendCode);
+    const res = room.addHuman(conn, name, conn.data.friendCode, conn.data.mode);
     if (!res.ok) {
       this.metrics.inc('joins_rejected');
       conn.send(errorMessage(res.error, 'that room is full'));

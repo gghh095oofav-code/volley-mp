@@ -235,6 +235,9 @@ export class Room {
     if (events.length) {
       for (const e of events) {
         if (e.ev === 'point') this.metrics.inc('points');
+        // Score, serving side and rotation positions all change here, so clients
+        // get fresh room state rather than a stale one until the next join.
+        if (e.ev === 'point' || e.ev === 'rotation') this.broadcast(this.roomState());
         // The toss result belongs in room state too, so every client can show it.
         if (e.ev === 'coin_toss') this.broadcast(this.roomState());
         // A refused action goes back to the player who asked, with the reason.
@@ -683,7 +686,33 @@ export class RoomManager {
     let players = 0;
     let matches = 0;
     for (const [code, room] of this.rooms) {
-      room.step(dt);
+      // One room's failure must never starve the other rooms: a throw here used
+      // to abort the whole loop, so every match on the server stopped getting
+      // snapshots while its sim kept running. Count it, log it, and close a room
+      // that keeps failing instead of letting it run blind.
+      try {
+        room.step(dt);
+      } catch (err) {
+        this.metrics.inc('room_errors');
+        room.errors = (room.errors || 0) + 1;
+        if (room.errors <= 3 || room.errors % 200 === 0) {
+          this.log.error('room_step_error', { room: code, count: room.errors, error: String(err && err.stack ? err.stack : err) });
+        }
+        if (room.errors > 200) {
+          this.log.error('room_closed_after_errors', { room: code, count: room.errors });
+          for (const slot of room.slots.values()) {
+            const conn = slot.conn;
+            if (conn && conn.readyState === 'open') {
+              try { room.send(conn, { t: 'error', code: 'room_failed', message: 'this room hit a server error, open a new one' }); } catch { /* going away */ }
+            }
+          }
+          this.rooms.delete(code);
+          this.metrics.inc('rooms_closed');
+          continue;
+        }
+        continue;
+      }
+      room.errors = 0;
       players += room.connectedHumans.length;
       if (room.match.phase === 'rally' || room.match.phase === 'serve' || room.match.phase === 'countdown') matches++;
       if (room.match.tick % Math.round(this.cfg.tickHz) === 0) {

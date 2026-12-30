@@ -27,7 +27,8 @@ origins work as well as `https://`.
 {"t":"team","team":0}
 {"t":"team","team":0,"slot":1}
 {"t":"ready","ready":true}
-{"t":"i","seq":17,"mx":0.5,"mz":-1,"j":false,"a":"spike"}
+{"t":"i","seq":17,"mx":0.5,"mz":-1,"j":false,"a":"spike","ax":0.3,"az":-0.6}
+{"t":"profile","name":"Prince","mode":"touch"}
 {"t":"presence","codes":["AB2CD3","XY7Z29"]}
 {"t":"invite","code":"AB2CD3"}
 {"t":"ping","ts":1735470000000}
@@ -42,6 +43,16 @@ origins work as well as `https://`.
   `serve`, `bump`, `set`, `spike`, `tip`, `block`. `seq` must increase.
 - `team` only while the room is in the lobby. `join` is refused with `match_running`
 while a match is in `serve` or `rally`; resuming your own slot still works.
+- `a` names the action: `serve`, `bump`, `set`, `spike`, `tip`, `block`, `dig`.
+  The server rules on it (see "Actions" below) instead of guessing from context.
+- `ax` and `az` are the aim axes, both optional, both -1..1: `ax` is lateral (left to
+  right), `az` is length (short to deep). Send neither and the action uses the old
+  behaviour. A value outside the range is refused with `bad_message bad_aim`.
+- `profile` carries the player's display name from the game's profile screen and,
+  optionally, the control mode the client is using. Names are trimmed, stripped of
+  control characters and capped at 16 characters; an empty name keeps the current
+  one and a player with no name at all is `Player`. Modes are `touch`, `tilt`,
+  `stick`, `keyboard`; anything else is refused with `bad_message bad_mode`.
 - `team` takes an optional `slot`: an integer 0..(`teamSize`-1) picking the exact
   position on that side. Omit it and the server gives you the first free slot, as
   before. `slot` is refused with `slot_taken` when another player holds it, and
@@ -123,7 +134,26 @@ Events inside `batch`:
    its own when the ball falls back to hand height, so a serve always happens.
    `serveTimeout` still auto-serves for a bot or a disconnected server.
 
-Errors: `bad_message bad_json bad_move bad_seq bad_action bad_code bad_team bad_pid
+## Actions
+
+The client asks; the server rules. A refused action comes back only to the player who
+asked, as `{"t":"error","code":"bad_action","message":"<reason>","action":"set"}`, and it
+changes nothing: the ball, the touch count and the cooldown stay as they were.
+
+| Action | Legal when |
+| --- | --- |
+| `serve` | you are the serving player, during the serve |
+| `dig`, `bump` | any touch |
+| `set` | second touch of your side only |
+| `spike` | third touch, or any touch with the ball above the tape in the front court |
+| `block` | at the net (within 2.2 m), the ball above the tape, and the last touch was theirs |
+| `tip` | any touch |
+
+A press that cannot reach the ball is not an error: the action simply does not land.
+`az` places the same action short or deep: a spike with `az:-1` drops just over the
+net, `az:1` sends it deep; a set with `az:1` stays tight to the net.
+
+Errors: `bad_message bad_json bad_move bad_seq bad_action bad_code bad_team bad_pid bad_aim bad_mode bad_profile
 bad_codes hello_required auth_failed no_such_room room_full no_capacity rate_limited
 match_running team_full not_in_room invite_self invite_offline invite_busy`.
 
@@ -157,3 +187,47 @@ loss, 3 at ≤150 ms or ≤3 %, 2 at ≤250 ms or ≤8 %, 1 at ≤400 ms or ≤1
 4096-byte messages, 60 inputs/s sustained (burst 90), 20 presence and 10 invite
 requests a minute, 12 sockets per IP, 30 join attempts a minute, 200 rooms, 1-4 per
 side, 10 protocol errors then close 4002, 30 s silence then terminate.
+
+## Serve, movement and rotation
+
+The serve belongs to one player at a time. The server's id rides in every snapshot as
+`sv`, and the player at rotation position 0 on the serving side is that player.
+
+- **Who serves.** The coin toss picks the side (`{"ev":"coin_toss","serving":0}`), and
+  the first serve comes from position 0 on that side. After that only a side-out moves
+  the serve: the side that wins a point while receiving rotates one position and the
+  player who lands on position 0 serves next.
+- **Legality.** `serve` is refused with `bad_action` and one of these reasons when it is
+  not legal: `only the serving player can serve`, `serve from behind the end line`
+  (|z| < half length), `serve from inside the court width` (|x| > half width). The ball
+  is only ever struck from behind the line: if the server somehow drifted in, the server
+  puts him back at the service spot before the strike.
+- **Movement lock.** While the phase is `serve` the serving player's movement input is
+  ignored, so nobody can walk in and serve from mid-court. He can still press serve.
+- **Auto serve.** If the serving player is a bot, is disconnected, or lets the serve
+  timeout run out, the server tosses and serves for him.
+- **Formations.** On every serve the serving side stands in its attack shape (the
+  non-server inside the attack line, the server behind his end line) and the receiving
+  side takes its receive formation (everyone deeper than the 4.5 m attack line, nobody at
+  the net). Positions come from rotation position, so they follow a side-out.
+
+### Rotation positions
+
+Every player carries `pos`, his rotation position on his own side, `0 .. teamSize-1`.
+It appears in two places:
+
+- room state: `players[].pos`
+- snapshots: the tenth field of each player row, so a row is
+  `[id, x, y, z, team, pose, yaw, connected, slot, pos]`
+
+```json
+{"t":"e","ev":"rotation","team":0,"order":["p-3","p-7"]}
+```
+
+`order` is the side's player ids sorted by their new position, so `order[0]` is the
+player who serves next. A side-out also emits `{"ev":"point","team":0,...}`, and the room
+broadcasts fresh room state on both events, so a client that only renders room state
+still sees the score, the serving side and the new positions without waiting for a join.
+
+With empty seats or bots the rotation still moves exactly the players who are on court,
+one position each, and no two players ever share a position or a spot.

@@ -1,17 +1,23 @@
 name: keepalive
 
-# Keeps the free Render web service awake.
-# Render's free plan sleeps a web service after 15 minutes without traffic.
-# Pings ONLY volley-mp. Do not add skyline-server: the 750 free instance
-# hours per month are shared across all free services on the account.
+# Keeps the free Render web service awake during the hours it gets played.
+# Render's free plan sleeps a web service after 15 minutes without traffic, and
+# the request that wakes one comes back as 502, so the first Play online fails.
+# Pings ONLY volley-mp. Do not add skyline-server: the 750 free instance hours
+# per month are shared across all free services on the account, and the APK
+# download now lives on GitHub Pages, which never sleeps.
 #
-# Note: GitHub runs this schedule at best effort. In practice it has fired
-# only a few times a day here, so it does not reliably hold the service
-# awake; the game app waking the server on open is still the real path.
+# Window: every 10 minutes, 03:00-20:59 UTC = 08:30-02:30 IST. That is about
+# 558 instance hours a month, inside the 750 free hours. The service is left to
+# sleep overnight on purpose.
+#
+# Note: GitHub runs this schedule at best effort and can be late or skip a run,
+# so it reduces cold starts rather than removing them. The client already
+# reconnects with backoff, so a missed run costs one retry, not a dead game.
 
 on:
   schedule:
-    - cron: "*/5 * * * *"
+    - cron: "*/10 3-20 * * *"
   workflow_dispatch:
 
 permissions: {}

@@ -1,10 +1,13 @@
 name: keepalive
 
 # Keeps the free Render web service awake.
-# Render's free plan sleeps a web service after 15 minutes without traffic;
-# a request every few minutes from here counts as traffic.
+# Render's free plan sleeps a web service after 15 minutes without traffic.
 # Pings ONLY volley-mp. Do not add skyline-server: the 750 free instance
 # hours per month are shared across all free services on the account.
+#
+# Note: GitHub runs this schedule at best effort. In practice it has fired
+# only a few times a day here, so it does not reliably hold the service
+# awake; the game app waking the server on open is still the real path.
 
 on:
   schedule:
@@ -20,19 +23,19 @@ concurrency:
 jobs:
   ping:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - name: Ping volley-mp health endpoint
         run: |
           url="https://volley-mp.onrender.com/health"
-          for attempt in 1 2 3 4 5 6; do
-            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 60 "$url" || echo 000)
+          for attempt in $(seq 1 12); do
+            code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "$url" || echo 000)
             echo "attempt $attempt: HTTP $code"
             if [ "$code" = "200" ]; then
               echo "volley-mp is awake"
               exit 0
             fi
-            sleep 10
+            sleep 15
           done
-          echo "::error::volley-mp /health did not return 200 after 6 attempts"
+          echo "::error::volley-mp /health did not return 200 after 12 attempts"
           exit 1
